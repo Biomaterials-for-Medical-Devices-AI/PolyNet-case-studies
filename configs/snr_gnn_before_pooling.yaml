@@ -1,0 +1,88 @@
+# =============================================================================
+# PolyNet case studies — molar-ratio ablation: GNN weighting = before_pooling
+# =============================================================================
+# GCN on the copolymer graph, where node embeddings are scaled by their
+# monomer's ratio after message passing, before pooling.
+# All snr_ratio_* / snr_gnn_* configs and snr_random.yaml share the data, seed
+# and random sampler, so their 10 splits are identical and paired comparisons
+# across configs are valid (scripts/analyse_results.py, section 5).
+#
+# Run from the repository root:
+#   polynet run --config configs/snr_gnn_before_pooling.yaml
+# =============================================================================
+
+experiment:
+  name: "snr_gnn_before_pooling"
+  output_dir: "results/snr_gnn_before_pooling"
+  random_seed: 42
+
+data:
+  data_name: "snr_train.csv"
+  data_path: "datasets/snr_train.csv"
+  smiles_cols: ["smiles_1", "smiles_2", "smiles_3", "smiles_4", "smiles_5", "smiles_6"]
+  canonicalise_smiles: true
+  target_variable_col: "SNR"
+  problem_type: "regression"
+  string_representation: "psmiles"
+  id_col: "ID"
+  num_classes: 1
+  target_variable_name: "SNR"
+  target_variable_units: null
+  class_names: null
+
+representations:
+  smiles_merge_approach: "weighted_average"
+  node_features:
+    GetAtomicNum:
+      allowable_vals: [6, 8, 9, 16]        # C O F S
+      wildcard: false
+    GetTotalNumHs:
+      allowable_vals: [0, 1, 2, 3]
+      wildcard: false
+    IsAttachmentPoint: {}
+  edge_features:
+    GetBondTypeAsDouble:
+      allowable_vals: [1.0, 2.0]
+      wildcard: true
+  weights_col:
+    smiles_1: "ratio_1"
+    smiles_2: "ratio_2"
+    smiles_3: "ratio_3"
+    smiles_4: "ratio_4"
+    smiles_5: "ratio_5"
+    smiles_6: "ratio_6"
+
+splitting:
+  split_type: "train_val_test"
+  split_method: "random"
+  train_set_balance: null
+  test_ratio: 0.15
+  val_ratio: 0.15
+  n_bootstrap_iterations: 10
+  sampler: "random"
+
+gnn_training:
+  train_gnn: true
+  gnn_convolutional_layers:
+    GCN:
+      LearningRate: 0.001
+      BatchSize: 32
+      improved: false
+      embedding_dim: 64
+      n_convolutions: 3
+      readout_layers: 2
+      dropout: 0.1
+      pooling: "global_mean_pool"
+      apply_weighting_to_graph: "before_pooling"
+
+training:
+  epochs: 200
+
+target_transform:
+  strategy: "standard_scaler"
+
+explainability:
+  enabled: false
+
+tml_models:
+  train_tml: false

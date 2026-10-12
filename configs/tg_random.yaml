@@ -1,0 +1,157 @@
+# =============================================================================
+# PolyNet case studies — Tg, random (interpolative) splits
+# =============================================================================
+# 3,000 homopolymers from the curated Tg benchmark (scripts/prepare_data.py).
+# Same data, models and settings as tg_kmeans.yaml; only the sampler differs,
+# so the two experiments contrast interpolation (random test sets) with
+# extrapolation (k-means cluster test sets).
+#
+# This experiment also:
+#   - explains the models (GNN fragment masking, TML SHAP)   → finding 3
+#   - predicts the held-out new-scaffold polymers with the applicability
+#     domain under both distances                           → findings 1 and 2
+#
+# Run from the repository root:
+#   polynet run --config configs/tg_random.yaml
+# =============================================================================
+
+experiment:
+  name: "tg_random"
+  output_dir: "results/tg_random"
+  random_seed: 42
+
+data:
+  data_name: "tg_train.csv"
+  data_path: "datasets/tg_train.csv"
+  smiles_cols: ["PSMILES"]
+  canonicalise_smiles: true
+  target_variable_col: "Tg(K)"
+  problem_type: "regression"
+  string_representation: "psmiles"
+  id_col: "ID"
+  num_classes: 1
+  target_variable_name: "Tg"
+  target_variable_units: "K"
+  class_names: null
+
+representations:
+  smiles_merge_approach: "no_merging"
+  # Graph (GNNs)
+  node_features:
+    GetAtomicNum:
+      allowable_vals: [6, 7, 8, 9, 14, 15, 16, 17, 35]   # C N O F Si P S Cl Br (+ other)
+      wildcard: true
+    GetTotalNumHs:
+      allowable_vals: [0, 1, 2, 3]
+      wildcard: true
+    GetIsAromatic:
+      allowable_vals: [true, false]
+      wildcard: false
+    IsAttachmentPoint: {}
+  edge_features:
+    GetBondTypeAsDouble:
+      allowable_vals: [1.0, 1.5, 2.0, 3.0]
+      wildcard: true
+  # Vectors (TML): physchem descriptors, substructure counts, polymer-specific
+  molecular_descriptors:
+    rdkit: "all"
+    morgan: true                 # count Morgan, 2048 bins, radius 3
+    polymetrix:
+      polymer: "all"
+      backbone: "all"
+      side_chain: "all"
+      agg: ["sum", "mean"]
+  weights_col: null
+
+splitting:
+  split_type: "train_val_test"
+  split_method: "random"
+  train_set_balance: null
+  test_ratio: 0.15
+  val_ratio: 0.15
+  n_bootstrap_iterations: 10     # >= 6 needed for split-level significance tests
+  sampler: "random"
+
+gnn_training:
+  train_gnn: true
+  gnn_convolutional_layers:
+    GCN:
+      LearningRate: 0.001
+      BatchSize: 64
+      improved: false
+      embedding_dim: 64
+      n_convolutions: 3
+      readout_layers: 2
+      dropout: 0.1
+      pooling: "global_mean_pool"
+    GAT:
+      LearningRate: 0.001
+      BatchSize: 64
+      num_heads: 4
+      embedding_dim: 64
+      n_convolutions: 3
+      readout_layers: 2
+      dropout: 0.1
+      pooling: "global_mean_pool"
+
+training:
+  epochs: 150
+
+target_transform:
+  strategy: "standard_scaler"
+
+feature_preprocessing:
+  scaler: "standard_scaler"
+  selectors:
+    variance:
+      threshold: 0.05
+    correlation:
+      threshold: 0.95
+
+tml_models:
+  train_tml: true
+  include_validation_in_training: false   # TML and GNN trained on identical data
+  selected_models:
+    random_forest:
+      n_estimators: 300
+      max_depth: 20
+    xgboost:
+      n_estimators: 400
+      max_depth: 6
+      learning_rate: 0.05
+
+# --- Finding 3: explainability ----------------------------------------------
+explainability:                  # GNN chemistry masking on BRICS fragments
+  enabled: true
+  algorithm: "chemistry_masking"
+  models: ["GCN"]
+  bootstraps: [1, 2, 3]
+  fragmentation: "brics"
+  explain_set: "test"
+  normalisation: "per_model"
+  target_class: null
+  plot_type: "ridge"
+  top_n: 10
+
+tml_explainability:              # SHAP on the random forest
+  enabled: true
+  models: ["random_forest"]
+  representations: ["rdkit"]
+  bootstraps: "all"
+  explain_set: "test"
+  normalisation: "per_model"
+  target_class: null
+  plot_type: "beeswarm"
+  top_n: 15
+  local_explain_sample_ids: null
+
+# --- Findings 1 and 2: deployment on new scaffolds ---------------------------
+prediction:
+  enabled: true
+  data_path: "datasets/tg_new.csv"
+  applicability_domain:
+    enabled: true
+    metric: ["ruzicka_morgan", "euclidean_model_inputs"]
+    k_neighbours: 5
+    z: 0.5
+    n_bins: 5

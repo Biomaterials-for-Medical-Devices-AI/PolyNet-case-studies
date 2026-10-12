@@ -1,0 +1,75 @@
+# =============================================================================
+# PolyNet case studies — molar-ratio ablation: no ratios (TML)
+# =============================================================================
+# Every polymer contains the same six monomers, so without the molar ratios all
+# polymers get the same input. Lower bound: what the models learn without any
+# composition information. Compare with snr_random.yaml (ratio-weighted).
+# All snr_ratio_* / snr_gnn_* configs and snr_random.yaml share the data, seed
+# and random sampler, so their 10 splits are identical and paired comparisons
+# across configs are valid (scripts/analyse_results.py, section 5).
+#
+# Run from the repository root:
+#   polynet run --config configs/snr_ratio_none.yaml
+# =============================================================================
+
+experiment:
+  name: "snr_ratio_none"
+  output_dir: "results/snr_ratio_none"
+  random_seed: 42
+
+data:
+  data_name: "snr_train.csv"
+  data_path: "datasets/snr_train.csv"
+  smiles_cols: ["smiles_1", "smiles_2", "smiles_3", "smiles_4", "smiles_5", "smiles_6"]
+  canonicalise_smiles: true
+  target_variable_col: "SNR"
+  problem_type: "regression"
+  string_representation: "psmiles"
+  id_col: "ID"
+  num_classes: 1
+  target_variable_name: "SNR"
+  target_variable_units: null
+  class_names: null
+
+representations:
+  smiles_merge_approach: "concatenate"        # monomer vectors side by side, ratios unused
+  molecular_descriptors:
+    rdkit: "all"
+    morgan: true
+  weights_col: null
+
+splitting:
+  split_type: "train_val_test"
+  split_method: "random"
+  train_set_balance: null
+  test_ratio: 0.15
+  val_ratio: 0.15
+  n_bootstrap_iterations: 10
+  sampler: "random"
+
+gnn_training:
+  train_gnn: false
+
+target_transform:
+  strategy: "standard_scaler"
+
+feature_preprocessing:
+  scaler: "standard_scaler"
+  selectors: {}                # inputs are constant here; keep them
+
+tml_models:
+  train_tml: true
+  include_validation_in_training: false
+  selected_models:
+    random_forest:
+      n_estimators: 300
+      max_depth: 20
+    xgboost:
+      n_estimators: 400
+      max_depth: 6
+      learning_rate: 0.05
+    linear_regression: {}
+
+explainability:
+  enabled: false
+
