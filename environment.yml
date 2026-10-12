@@ -1,0 +1,13 @@
+# Environment for the PolyNet case studies.
+#   conda env create -f environment.yml
+#   conda activate polynet-case-studies
+#   polynet install-psmiles   # PSMILES canonicaliser (non-commercial licence)
+# For the exact versions the results were checked with, see requirements-lock.txt.
+name: polynet-case-studies
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - polynet==1.0.3
