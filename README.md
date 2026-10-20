@@ -46,9 +46,9 @@ The datasets are written as PSMILES, which PolyNet canonicalises with
 polynet install-psmiles
 ```
 
-`environment.yml` installs PolyNet 1.0.3 and lets pip choose its dependencies;
-`requirements-lock.txt` lists the exact versions the results were checked with
-(`pip install -r requirements-lock.txt` inside a Python 3.11 environment).
+`environment.yml` requests PolyNet 1.0.4 and lets pip choose its dependencies.
+`requirements-lock.txt` is an older Python 3.11 dependency snapshot that still
+pins PolyNet 1.0.3; it is not a lock file for the current environment.
 
 Check the installation:
 
@@ -131,25 +131,37 @@ python scripts/make_figures.py
 `analysis/summary.md` describes the results in words, with the tables in
 `analysis/*.csv`. For the Tg explanations it also tests what drives the GNN fragment
 attributions (`analysis/tg_random_fragment_*.csv`): rotatable bonds, ring content and
-polarity descriptors, with p-values corrected for the descriptor × subset combinations scanned. The figures use PolyNet's own tools (applicability domain,
-statistical tests, parity and p-value plots) plus matplotlib, seaborn and RDKit:
+polarity descriptors, with p-values corrected across the descriptor × subset
+combinations scanned. The figures use PolyNet's own tools (applicability domain,
+statistical tests, parity and p-value plots) plus matplotlib, seaborn and RDKit.
+The table lists the generated figure stems; each has a PDF and PNG.
 
 | File | Paper figure |
 |---|---|
-| `figures/fig4_evaluation_outputs` | Figure 4: Tg parity, GCN learning curve (split 1), split MAE, and pairwise p-values |
-| `figures/fig5_explain_gnn` | Figure 5 |
-| `figures/fig6_explain_tml` | Figure 6 |
-| `figures/fig8_splitting` | Figure 8 |
-| `figures/fig9_applicability_domain_tg` | Figure 9 |
-| `figures/fig10_explainability` | Figure 10 |
-| `figures/fig11_ratio_ablation` | Figure 11 |
-| `figures/fig12_applicability_domain_snr` | Figure 12 |
-| `figures/FigS1_GNNGlobalExplanations` | Figure S1: bar and strip versions of Figure 5a, with the labelled fragment substructures |
+| `figures/fig4_evaluation_outputs` | Figure 4: Tg test-set parity, split-1 GCN learning curve, MAE across ten random splits, and corrected pairwise p-values |
+| `figures/fig5_explain_gnn` | Figure 5: SNR GCN fragment attributions, global and for one polymer |
+| `figures/fig6_explain_tml` | Figure 6: SNR random-forest/RDKit SHAP values, global top eight and local |
+| `figures/fig8_splitting` | Figure 8: model performance and split comparisons |
+| `figures/fig9_applicability_domain_tg` | Figure 9: Tg external-error and applicability-domain results |
+| `figures/fig10_explainability` | Figure 10: Tg SHAP and GCN fragment attribution results |
+| `figures/fig11_ratio_ablation` | Figure 11: SNR molar-ratio handling strategies |
+| `figures/fig12_applicability_domain_snr` | Figure 12: SNR external-error and applicability-domain results; panel c has five estimate-eligible bins and a separate no-estimate group |
+| `figures/FigS1_GNNGlobalExplanations` | Figure S1: bar and strip versions of Figure 5a, plus the ranked fragment structures |
 | `figures/FigS2_TMLGlobalExplanations` | Figure S2: bar and violin versions of Figure 6a |
 | `figures/FigS3_TMLLocalExplanations` | Figure S3: force and bar versions of Figure 6b |
-| `figures/figS_*` | not in the paper |
+| `figures/figS10_pvalues_tg` | Figure S10: Tg pairwise p-values |
+| `figures/figS11_estimated_vs_observed_error_tg` | Figure S11: internal estimated versus observed external Tg error |
+| `figures/figS12_attribution_vs_flexibility` | Figure S12: Tg fragment attribution versus flexibility descriptors |
+| `figures/figS13_tg_vs_size_fsp3` | Figure S13: Tg, repeat-unit size, Fsp3 and rotatable-bond density |
+| `figures/figS14_shared_outlier_structures` | Figure S14: example structures of the shared Fsp3/Tg outliers |
+| `figures/figS15_pvalues_snr` | Figure S15: SNR pairwise p-values |
+| `figures/figS16_estimated_vs_observed_error_snr` | Figure S16: internal estimated versus observed external SNR error |
 
-The supplementary figure about Fsp3 and rotatable bonds (`figS13_tg_vs_size_fsp3`) is described in `analysis/si_text_fsp3_vs_rotatable_bonds.md` (draft SI text and caption).
+The Fsp3 and rotatable-bond analysis behind Figures S13 and S14 is described in
+`analysis/si_text_fsp3_vs_rotatable_bonds.md` (draft SI text and captions for S13 and S14).
+Draft captions for the error-estimate comparisons are in
+`analysis/figS11_estimated_vs_observed_error_tg.md` and
+`analysis/figS16_estimated_vs_observed_error_snr.md`.
 
 Both scripts only need `results/` and `datasets/`, and skip experiments that have
 not been run. Test-set similarities are cached in `results/.cache/`; delete it after
