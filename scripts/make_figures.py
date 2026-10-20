@@ -13,15 +13,27 @@ experiment outputs with PolyNet and its dependencies:
 
 Figures (``figures/``, PDF + 300-dpi PNG):
 
-1. ``fig1_splitting`` — test MAE per model and sampler; test-set similarity to
+1. ``fig8_splitting`` — test MAE per model and sampler; test-set similarity to
    training per sampler; random vs target-property splits.
-2. ``fig2_error_vs_similarity`` — MAE in equal-count similarity bins (Tg, SNR).
-3. ``fig3_applicability_domain`` — new-data error vs domain score (Ruzicka vs
+3. ``fig9_applicability_domain_tg`` / ``fig12_applicability_domain_snr`` — new-data error vs domain score (Ruzicka vs
    Euclidean) and per-model AUROC for the largest errors (Tg, SNR).
-4. ``fig4_explainability`` — SHAP directions (random forest, RDKit) and GNN
+S. ``figS11_estimated_vs_observed_error_tg`` / ``figS16_estimated_vs_observed_error_snr`` —
+   internal-test error estimates versus observed external error for the RF–RDKit model.
+4. ``fig10_explainability`` — SHAP directions (random forest, RDKit) and GNN
    BRICS-fragment attributions vs fragment chemistry.
-6. ``fig6_ratio_ablation`` — molar-ratio encodings (TML) and GNN weighting.
+6. ``fig11_ratio_ablation`` — molar-ratio encodings (TML) and GNN weighting.
+E. ``fig4_evaluation_outputs`` — the model-evaluation plots of PolyNet's Analyse
+   Results page (parity, metric box plots, GCN learning curve, p-value matrix) for the Tg random
+   splits, drawn with PolyNet's own plotting functions.
+X. ``fig5_explain_gnn`` / ``fig6_explain_tml`` — PolyNet's explainability plots (GNN
+   fragment attributions, TML SHAP; global and local) for the ¹⁹F MRI SNR
+   example experiment ``snr_explain``, as saved by ``polynet run``.
 S. ``figS_pvalues_*`` — pairwise p-value matrices (PolyNet's own plot).
+S. ``figS13_tg_vs_size_fsp3`` — measured Tg of the training polymers vs total atoms and Fsp3, and rotatable bonds per heavy atom vs Fsp3.
+S. ``figS12_attribution_vs_flexibility`` — fragment attribution vs several flexibility-related descriptors (as fig4 c).
+S. ``FigS1_GNNGlobalExplanations`` — the global GNN explanation of fig5_explain_gnn a with the other two GUI plot types (bar, strip).
+S. ``FigS2_TMLGlobalExplanations`` — the global SHAP explanation of fig6_explain_tml a with the other two GUI plot types (bar, violin).
+S. ``FigS3_TMLLocalExplanations`` — the local SHAP explanation of fig6_explain_tml b with the other two GUI plot types (force, bar).
 
 Needs ``results/`` (from the experiments) and ``datasets/``. From the
 repository root::
@@ -31,22 +43,36 @@ repository root::
 
 from __future__ import annotations
 
+import io
 import json
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 import matplotlib
 
 matplotlib.use("Agg")
+import matplotlib.text  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from rdkit import Chem, RDLogger  # noqa: E402
 from rdkit.Chem import Descriptors, Draw, rdMolDescriptors  # noqa: E402
-from scipy.stats import spearmanr  # noqa: E402
+from scipy.stats import spearmanr, wilcoxon  # noqa: E402
 import seaborn as sns  # noqa: E402
+from statsmodels.stats.multitest import multipletests  # noqa: E402
+import torch  # noqa: E402
 from sklearn.metrics import roc_auc_score  # noqa: E402
 
+from fragment_descriptors import (  # noqa: E402
+    fraction_csp3,
+    has_aromatic_ring,
+    heavy_atoms,
+    heteroatom_fraction,
+    rotatable_bonds,
+    total_atoms,
+)
 from polynet.applicability import KNNApplicabilityDomain, knn_similarity  # noqa: E402
 from polynet.applicability.reference import load_split_ids, load_training_dataset  # noqa: E402
 from polynet.config.io import load_options  # noqa: E402
@@ -62,7 +88,13 @@ from polynet.utils.statistical_analysis import (  # noqa: E402
     mean_split_sizes,
     metrics_pvalue_matrix,
 )
-from polynet.visualization import plot_parity, plot_pvalue_matrix, save_plot  # noqa: E402
+from polynet.config.display_names import prettify_label  # noqa: E402
+from polynet.visualization import (  # noqa: E402
+    plot_bootstrap_boxplots,
+    plot_parity,
+    plot_pvalue_matrix,
+    save_plot,
+)
 
 RDLogger.DisableLog("rdApp.*")
 ROOT = Path(__file__).resolve().parents[1]
@@ -119,8 +151,8 @@ def save(fig: plt.Figure, name: str) -> None:
     print(f"  {name}")
 
 
-def panel(ax, letter: str) -> None:
-    ax.text(-0.14, 1.04, letter, transform=ax.transAxes, fontsize=10, fontweight="bold", va="bottom")
+def panel(ax, letter: str, size: float = 10) -> None:
+    ax.text(-0.14, 1.04, letter, transform=ax.transAxes, fontsize=size, fontweight="bold", va="bottom")
 
 
 def model_parts(model: str) -> tuple[str, str]:
@@ -287,28 +319,34 @@ def fig1_splitting(sims: dict[str, pd.DataFrame]) -> None:
     ax_a.set_title("Tg: test error over 10 repeated splits (mean ± s.d.)", loc="left")
     panel(ax_a, "a")
 
-    data = pd.concat([sims[s].assign(sampler=SAMPLER_LABELS[s]) for s in samplers])
-    order = [SAMPLER_LABELS[s] for s in samplers]
+    # Panel b also shows the target-property split (3 repeats) when it has been run.
+    novelty = {s: sims[s] for s in samplers}
+    if available("tg_target_property"):
+        novelty["target_property"] = test_similarity("tg_target_property")
+    kinds = list(novelty)
+    data = pd.concat([novelty[s].assign(sampler=SAMPLER_LABELS[s]) for s in kinds])
+    order = [SAMPLER_LABELS[s] for s in kinds]
     sns.violinplot(data=data, x="sampler", y="similarity", order=order, hue="sampler", hue_order=order,
-                   palette=[SAMPLER_COLOURS[s] for s in samplers], inner="quartile", cut=0, linewidth=0.6,
+                   palette=[SAMPLER_COLOURS[s] for s in kinds], inner="quartile", cut=0, linewidth=0.6,
                    ax=ax_b, legend=False)
     # Quartile lines: white on the dark (k-means) violin so they stay visible.
     for line in ax_b.lines:
         x = np.mean(line.get_xdata())
         idx = int(round(x))
-        if 0 <= idx < len(samplers) and samplers[idx] == "kmeans":
+        if 0 <= idx < len(kinds) and kinds[idx] == "kmeans":
             line.set_color("white")
-    for i, s in enumerate(samplers):
-        ax_b.text(i, 1.0, f"{sims[s]['in_domain'].mean():.0%}\nin domain", ha="center", va="bottom", fontsize=6.5, color=MUTED)
+    for i, s in enumerate(kinds):
+        ax_b.text(i, 1.0, f"{novelty[s]['in_domain'].mean():.0%}\nin domain", ha="center", va="bottom", fontsize=6, color=MUTED)
     ax_b.set_ylim(0, 1.12)
     ax_b.set_xlabel("")
+    ax_b.set_xticks(range(len(kinds)), [SAMPLER_LABELS[s].replace("Target property", "Target\nproperty") for s in kinds])
     ax_b.set_ylabel("Similarity of test polymers\nto their training set")
     ax_b.set_title("Test-set novelty", loc="left")
     panel(ax_b, "b")
 
     if available("tg_target_property"):
         property_panels(fig.add_subplot(bottom[0, 0]), fig.add_subplot(bottom[0, 1]))
-    save(fig, "fig1_splitting")
+    save(fig, "fig8_splitting")
 
 
 def property_panels(ax_c, ax_d) -> None:
@@ -358,7 +396,7 @@ def property_panels(ax_c, ax_d) -> None:
     panel(ax_d, "d")
 
 
-# --- Figure 2: error vs similarity ---------------------------------------------
+# --- Shared similarity binning ---------------------------------------------------
 
 
 def binned(df: pd.DataFrame, n_bins: int = 6) -> pd.DataFrame:
@@ -369,53 +407,6 @@ def binned(df: pd.DataFrame, n_bins: int = 6) -> pd.DataFrame:
     )
     g["se"] = g["sd"] / np.sqrt(g["n"])
     return g
-
-
-def fig2_error_vs_similarity(sims: dict[str, pd.DataFrame]) -> None:
-    panels = []
-    tg = [s for s in ("random", "kmeans") if available(f"tg_{s}")]
-    if tg:
-        rows = []
-        for s in tg:
-            err = test_errors(f"tg_{s}", "Tg").assign(sampler=s)
-            rows.append(err.merge(sims[s], on=["id", "split"]))
-        panels.append(("Tg (K)", "Tg · test sets of " + ", ".join(SAMPLER_LABELS[s] for s in tg), pd.concat(rows),
-                       ["xgboost-morgan", "random_forest-rdkit", "GAT"]))
-    snr = [s for s in ("random", "kmeans") if available(f"snr_{s}")]
-    if snr:
-        rows = []
-        for s in snr:
-            sim = test_similarity(f"snr_{s}")
-            rows.append(test_errors(f"snr_{s}", "SNR").merge(sim, on=["id", "split"]))
-        panels.append(("SNR", "SNR · test sets of " + ", ".join(SAMPLER_LABELS[s] for s in snr), pd.concat(rows),
-                       ["xgboost-morgan", "random_forest-rdkit", "linear_regression-morgan"]))
-
-    fig, axes = plt.subplots(1, len(panels), figsize=(3.6 * len(panels), 2.9), squeeze=False)
-    for k, (ax, (unit, title, df, models)) in enumerate(zip(axes[0], panels)):
-        edges = np.quantile(df["similarity"], np.linspace(0, 1, 7))
-        for model in models:
-            d = df[df["model"] == model]
-            if d.empty:
-                continue
-            algo, rep = model_parts(model)
-            d = d.assign(bin=pd.cut(d["similarity"], edges, include_lowest=True))
-            g = d.groupby("bin", observed=True).agg(sim=("similarity", "median"), mae=("abs_error", "mean"),
-                                                    sd=("abs_error", "std"), n=("abs_error", "size"))
-            ax.errorbar(g["sim"], g["mae"], yerr=g["sd"] / np.sqrt(g["n"]), marker=ALGO_MARKERS[algo], ms=4,
-                        color=REP_COLOURS[rep], mec="white", mew=0.5, lw=1.4, capsize=0, label=model_label(model))
-        for e in edges:
-            ax.axvline(e, color=GRID, lw=0.6, zorder=0)
-        n_bin = int(len(df[df["model"] == models[0]]) / 6)
-        ax.set_xlabel("Similarity to the training set\n(mean Ruzicka, 5 nearest; count Morgan)")
-        ax.set_ylabel(f"Test MAE ({unit.split(' ')[1].strip('()')})" if "(" in unit else "Test MAE")
-        ax.set_ylim(0, None)
-        ax.set_title(title, loc="left")
-        ax.text(0.98, 0.97, f"6 equal-count bins\n≈{n_bin} predictions / bin / model", transform=ax.transAxes,
-                ha="right", va="top", fontsize=6.5, color=MUTED)
-        ax.legend(frameon=False, loc="lower left")
-        panel(ax, "ab"[k])
-    fig.tight_layout()
-    save(fig, "fig2_error_vs_similarity")
 
 
 # --- Figure 3: applicability domain on new data -----------------------------------
@@ -456,7 +447,8 @@ def ad_figure(experiment: str, new_file: str, new_group: str, dataset: str, unit
 
     (a, b) |error| of the random forest · RDKit ensemble (mean of the 10 split
     models) vs its domain score, Ruzicka on count Morgan and Euclidean on the
-    RDKit model inputs; (c) MAE in equal-count score bins for both distances;
+    RDKit model inputs; (c) MAE in score bins for both distances (for SNR, the
+    five estimate-eligible bins and separate no-estimate group match figS);
     (d) for every model, AUROC with which the domain score picks out the 25 %
     largest errors.
     """
@@ -469,50 +461,88 @@ def ad_figure(experiment: str, new_file: str, new_group: str, dataset: str, unit
     u = f" {unit}" if unit else ""
     fmt = f".{digits}f"
 
-    fig = plt.figure(figsize=(7.2, 5.6))
-    outer = fig.add_gridspec(2, 1, height_ratios=[1, 1.05], hspace=0.55)
-    top = outer[0].subgridspec(1, 3, wspace=0.42)
-    bottom = outer[1].subgridspec(1, 3, wspace=0.42)
+    large_text = out_name in {"fig9_applicability_domain_tg", "fig12_applicability_domain_snr"}
+    is_snr = out_name == "fig12_applicability_domain_snr"
+    if large_text:
+        fig = plt.figure(figsize=(8.4, 6.6 if is_snr else 7.2))
+        outer = fig.add_gridspec(2, 1, height_ratios=[1, 1.08 if is_snr else 1.35], hspace=0.63,
+                                 left=0.17, right=0.98, top=0.93, bottom=0.12)
+        top = outer[0].subgridspec(1, 3, wspace=0.45)
+        bottom = outer[1].subgridspec(1, 3, wspace=0.45)
+    else:
+        fig = plt.figure(figsize=(7.2, 5.6))
+        outer = fig.add_gridspec(2, 1, height_ratios=[1, 1.05], hspace=0.55)
+        top = outer[0].subgridspec(1, 3, wspace=0.42)
+        bottom = outer[1].subgridspec(1, 3, wspace=0.42)
+    scatter_axes = [fig.add_subplot(top[0, k]) for k in range(2)]
+    bin_ax = fig.add_subplot(top[0, 2])
+    model_ax = fig.add_subplot(bottom[0, :2])
+    legend_ax = fig.add_subplot(bottom[0, 2])
     for k, (label, col) in enumerate([("Ruzicka · count Morgan", "TML AD Ruzicka"),
                                       ("Euclidean · RDKit model inputs", "TML rdkit AD Euclidean")]):
-        ax = fig.add_subplot(top[0, k])
+        ax = scatter_axes[k]
         score, inside = preds[f"{col} Score"], preds[f"{col} In Domain"].astype(bool)
         hi = max(score.quantile(0.98), 1.2)
-        beyond = int((score > hi * 1.05).sum())
         ax.axvspan(1, hi * 1.05, color=NEW, alpha=0.07, lw=0)
-        ax.scatter(score[~is_new], err[~is_new], s=9, color=FAMILIAR, lw=0, alpha=0.8)
-        ax.scatter(score[is_new], err[is_new], s=9, color=NEW, lw=0, alpha=0.65)
+        ax.scatter(score[~is_new], err[~is_new], s=(20 if is_snr else 12) if large_text else 9, color=FAMILIAR, lw=0, alpha=0.8)
+        ax.scatter(score[is_new], err[is_new], s=(20 if is_snr else 12) if large_text else 9, color=NEW, lw=0, alpha=0.65)
         ax.axvline(1, color=MUTED, ls="--", lw=0.8)
         ax.set_xlim(0, hi * 1.05)
         rho = spearmanr(score, err).statistic
         ax.text(0.03, 0.97, f"ρ = {rho:.2f}\nMAE in {err[inside].mean():{fmt}}{u} · out {err[~inside].mean():{fmt}}{u}",
-                transform=ax.transAxes, va="top", fontsize=6.5,
+                transform=ax.transAxes, va="top", fontsize=10.5 if large_text else 6.5,
                 bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": GRID, "lw": 0.5})
-        if beyond:
-            ax.text(0.98, 0.03, f"{beyond} with score > {hi * 1.05:.1f} not shown",
-                    transform=ax.transAxes, ha="right", fontsize=5.5, color=MUTED)
-        ax.set_xlabel("Domain score (distance / cutoff)")
-        ax.set_ylabel(f"|error|{f' ({unit})' if unit else ''}" if k == 0 else "")
-        ax.set_title(label, loc="left", fontsize=8)
-        panel(ax, "ab"[k])
+        ax.set_xlabel("Domain score" if large_text else "Domain score (distance / cutoff)",
+                      fontsize=12 if large_text else None)
+        ax.set_ylabel(f"|error|{f' ({unit})' if unit else ''}" if k == 0 else "", fontsize=12 if large_text else None)
+        ax.set_title(label.replace("RDKit model inputs", "RDKit inputs") if large_text else label,
+                     loc="left", fontsize=11.5 if large_text else 8)
+        if large_text:
+            ax.tick_params(labelsize=11)
+        panel(ax, "ab"[k], size=15 if large_text else 10)
 
-    ax = fig.add_subplot(top[0, 2])
+    ax = bin_ax
     ticks = [str(i + 1) for i in range(n_bins)]
     ticks[0], ticks[-1] = f"1\nclosest", f"{n_bins}\nfarthest"
+    if is_snr:
+        ticks = [str(i + 1) for i in range(n_bins)] + ["No\nestimate"]
+        ax.axvspan(n_bins + 0.5, n_bins + 1.5, color="#f3f4f6", zorder=0)
     for col, label in [("TML AD Ruzicka", "Ruzicka"), ("TML rdkit AD Euclidean", "Euclidean")]:
         colour, marker = DIST_STYLE[label]
-        g = binned(pd.DataFrame({"similarity": preds[f"{col} Score"], "abs_error": err}), n_bins)
-        ax.errorbar(np.arange(len(g)), g["mae"], yerr=g["se"], marker=marker, ms=4.5, color=colour, lw=1.4,
-                    mec="white", mew=0.5, capsize=0, label=label)
-    ax.set_xticks(range(n_bins), ticks)
-    ax.set_xlabel(f"Domain-score bin (equal count, n ≈ {len(preds) // n_bins})")
-    ax.set_ylabel(f"MAE{f' ({unit})' if unit else ''}")
+        score = preds[f"{col} Score"]
+        if is_snr:
+            estimated = preds[f"random forest-rdkit AD {label} Expected Abs Error {target}"]
+            eligible = estimated.notna()
+            groups = pd.qcut(score.loc[eligible], n_bins, labels=False, duplicates="drop")
+            g = pd.DataFrame({"bin": groups, "abs_error": err.loc[eligible]}).groupby("bin").agg(
+                mae=("abs_error", "mean"), sd=("abs_error", "std"), n=("abs_error", "size"))
+            g["se"] = g["sd"] / np.sqrt(g["n"])
+            x = g.index.to_numpy() + 1
+        else:
+            g = binned(pd.DataFrame({"similarity": score, "abs_error": err}), n_bins)
+            x = np.arange(len(g))
+        ax.errorbar(x, g["mae"], yerr=g["se"], marker=marker, ms=7 if large_text else 4.5,
+                    color=colour, lw=1.8 if large_text else 1.4, mec="white", mew=0.5, capsize=0, label=label)
+        if is_snr and (~eligible).any():
+            missing_error = err.loc[~eligible]
+            ax.errorbar([n_bins + 1], [missing_error.mean()],
+                        yerr=[missing_error.std() / np.sqrt(len(missing_error))], marker=marker, ms=7,
+                        color=colour, mec="white", mew=0.5, capsize=0, linestyle="none")
+    ax.set_xticks(range(1, n_bins + 2) if is_snr else range(n_bins), ticks)
+    if is_snr:
+        ax.set_xlim(0.65, n_bins + 1.35)
+    ax.set_xlabel("Domain-score bin" if large_text else
+                  f"Domain-score bin (equal count, n ≈ {len(preds) // n_bins})",
+                  fontsize=12 if large_text else None)
+    ax.set_ylabel(f"MAE{f' ({unit})' if unit else ''}", fontsize=12 if large_text else None)
     ax.set_ylim(0, None)
-    ax.legend(frameon=False)
-    ax.set_title(f"{model_label('random_forest-rdkit')}, n = {len(preds)}", loc="left", fontsize=8)
-    panel(ax, "c")
+    ax.legend(frameon=False, fontsize=10.5 if large_text else None)
+    ax.set_title(f"{model_label('random_forest-rdkit')}, n = {len(preds)}", loc="left", fontsize=11.5 if large_text else 8)
+    if large_text:
+        ax.tick_params(labelsize=9.5 if is_snr else 11)
+    panel(ax, "c", size=15 if large_text else 10)
 
-    ax = fig.add_subplot(bottom[0, :2])
+    ax = model_ax
     s = ad_scores(preds, target, new_group)
     models = sorted(s["model"].unique(), key=lambda m: s.loc[(s["model"] == m), "AUROC"].max())
     for i, m in enumerate(models):
@@ -525,67 +555,117 @@ def ad_figure(experiment: str, new_file: str, new_group: str, dataset: str, unit
         ax.scatter(r, i, color=DIST_STYLE["Ruzicka"][0], marker=DIST_STYLE["Ruzicka"][1], s=26, zorder=3,
                    ec="white", lw=0.5)
     ax.axvline(0.5, color=MUTED, ls=":", lw=0.8)
-    ax.set_yticks(range(len(models)), [model_label(m.replace(" ", "_", 1) if "-" in m else m) for m in models])
+    ax.set_yticks(range(len(models)), [model_label(m.replace(" ", "_", 1) if "-" in m else m).replace(" (count)", "")
+                                       if large_text else model_label(m.replace(" ", "_", 1) if "-" in m else m)
+                                       for m in models])
     ax.set_xlim(0.45, 1.0)
-    ax.set_xlabel("AUROC: domain score → 25 % largest errors (ensemble predictions)")
-    ax.set_title(f"All models, n = {len(preds)}", loc="left", fontsize=8)
+    ax.set_xlabel("AUROC for the 25 % largest errors" if large_text else
+                  "AUROC: domain score → 25 % largest errors (ensemble predictions)",
+                  fontsize=12 if large_text else None)
+    ax.set_title(f"All models, n = {len(preds)}", loc="left", fontsize=11.5 if large_text else 8)
     ax.xaxis.grid(True)
     ax.set_axisbelow(True)
-    panel(ax, "d")
+    if large_text:
+        ax.tick_params(labelsize=11)
+    panel(ax, "d", size=15 if large_text else 10)
 
-    ax = fig.add_subplot(bottom[0, 2])
+    ax = legend_ax
     ax.axis("off")
     ax.legend(handles=[Line2D([], [], marker="o", ls="", color=FAMILIAR, label=f"familiar (n = {(~is_new).sum()})"),
                        Line2D([], [], marker="o", ls="", color=NEW, label=f"{new_group} (n = {is_new.sum()})"),
-                       Line2D([], [], color=MUTED, ls="--", label="domain boundary (score = 1)"),
+                       Line2D([], [], color=MUTED, ls="--", label="boundary (score = 1)" if large_text else "domain boundary (score = 1)"),
                        Line2D([], [], marker=DIST_STYLE["Ruzicka"][1], ls="-", lw=1.2, color=DIST_STYLE["Ruzicka"][0],
-                              label="Ruzicka · count Morgan"),
+                              label="Ruzicka · Morgan" if large_text else "Ruzicka · count Morgan"),
                        Line2D([], [], marker=DIST_STYLE["Euclidean"][1], ls="-", lw=1.2, color=DIST_STYLE["Euclidean"][0],
-                              label="Euclidean · model inputs")],
-              loc="center left", frameon=False, title=f"{dataset} · external data", alignment="left")
+                              label="Euclidean · inputs" if large_text else "Euclidean · model inputs")],
+              loc="center left", frameon=False,
+              title=f"{dataset} · ratio-weighted inputs\nexternal data" if is_snr else
+                    f"{dataset} · external data", alignment="left",
+              fontsize=11 if large_text else None,
+              title_fontsize=11 if large_text else None)
     save(fig, out_name)
 
 
 def fig3_applicability_domain() -> None:
-    ad_figure("tg_random", "tg_new.csv", "new scaffold", "Tg", "K", 0, 6, "fig3_applicability_domain_tg")
-    ad_figure("snr_random", "snr_new.csv", "new formulation", "SNR", "", 3, 4, "fig3_applicability_domain_snr")
+    ad_figure("tg_random", "tg_new.csv", "new scaffold", "Tg", "K", 0, 6, "fig9_applicability_domain_tg")
+    ad_figure("snr_random", "snr_new.csv", "new formulation", "SNR", "", 3, 5, "fig12_applicability_domain_snr")
+
+
+def figS_estimated_vs_observed_error() -> None:
+    """Compare PolyNet's internal-test error estimate with measured external error.
+
+    Both series use the same external polymers in each equal-count domain-score
+    group. The observed error is for the ten-model RF–RDKit ensemble, matching
+    figures 9 and 12; missing estimates beyond the calibrated range are shown
+    separately rather than extrapolated. Stars mark paired Wilcoxon comparisons
+    after Holm correction across the ten domain-score groups in each figure.
+    """
+    for dataset, target in (("tg", "Tg"), ("snr", "SNR")):
+        if not available(f"{dataset}_random"):
+            continue
+        fig, axes = plt.subplots(1, 2, figsize=(8.4, 4.8))
+        fig.subplots_adjust(left=0.11, right=0.98, top=0.83, bottom=0.25, wspace=0.25)
+        preds, _ = new_data(f"{dataset}_random", f"{dataset}_new.csv")
+        observed = (preds[f"random forest-rdkit Ensemble Predicted {target}"] - preds[f"True {target}"]).abs()
+        tests = []
+        for col, (distance, score_col) in enumerate((("Ruzicka", "TML AD Ruzicka Score"),
+                                                      ("Euclidean", "TML rdkit AD Euclidean Score"))):
+            ax = axes[col]
+            estimated = preds[f"random forest-rdkit AD {distance} Expected Abs Error {target}"]
+            valid = estimated.notna()
+            groups = pd.qcut(preds.loc[valid, score_col], 5, labels=False, duplicates="drop")
+            frame = pd.DataFrame({"group": groups, "estimated": estimated.loc[valid],
+                                  "observed": observed.loc[valid]})
+            summary = frame.groupby("group").agg(estimated=("estimated", "mean"),
+                                                  observed=("observed", "mean"),
+                                                  sd=("observed", "std"), n=("observed", "size"))
+            x = summary.index.to_numpy() + 1
+            se = summary["sd"].fillna(0) / np.sqrt(summary["n"])
+            for group, values in frame.groupby("group"):
+                differences = values["observed"] - values["estimated"]
+                p = wilcoxon(differences, alternative="two-sided", zero_method="pratt").pvalue
+                y = max(summary.loc[group, "estimated"], summary.loc[group, "observed"] + se.loc[group])
+                tests.append((ax, int(group) + 1, float(p), float(y)))
+            estimate_line, = ax.plot(x, summary["estimated"], color="#2a78d6", marker="s",
+                                     markersize=6, linewidth=2, label="Estimated from internal tests")
+            observed_line = ax.errorbar(x, summary["observed"], yerr=se, color="#eb6834", marker="o",
+                                        markersize=6, linewidth=2, capsize=3, label="Observed external MAE ± SE")
+            labels = ["1\nclosest", "2", "3", "4", "5\nfarthest"]
+            if (~valid).any():
+                beyond = observed.loc[~valid]
+                ax.axvspan(5.5, 6.5, color="#f3f4f6", zorder=0)
+                ax.errorbar([6], [beyond.mean()], yerr=[beyond.std() / np.sqrt(len(beyond))],
+                            color="#eb6834", marker="o", markersize=6, capsize=3, linestyle="none")
+                labels.append(f"No estimate\n(n={len(beyond)})")
+            ax.set_xticks(np.arange(1, len(labels) + 1), labels)
+            ax.set_xlim(0.65, len(labels) + 0.35)
+            ax.set_ylim(bottom=0)
+            ax.grid(axis="y", color=GRID, linewidth=0.7)
+            ax.set_axisbelow(True)
+            ax.tick_params(labelsize=10)
+            ax.set_title(f"{distance} (n={len(preds)})", fontsize=12, loc="left")
+            if col == 0:
+                ax.set_ylabel("Mean absolute error (K)" if dataset == "tg" else "Mean absolute error (SNR)", fontsize=11)
+            ax.set_xlabel("External polymers grouped by domain score", fontsize=11)
+            panel(ax, "ab"[col], size=14)
+
+        adjusted = multipletests([p for _, _, p, _ in tests], method="holm")[1]
+        for (ax, group, _, height), p in zip(tests, adjusted):
+            if p >= 0.05:
+                continue
+            stars = "***" if p < 0.001 else "**" if p < 0.01 else "*"
+            y = height + ax.get_ylim()[1] * 0.025
+            ax.text(group, y, stars, ha="center", va="bottom",
+                    fontsize=13, fontweight="bold", color=INK)
+            ax.set_ylim(top=max(ax.get_ylim()[1], y * 1.12))
+
+        fig.legend([estimate_line, observed_line], ["Estimated from internal tests", "Observed external MAE ± SE"],
+                   loc="upper center", bbox_to_anchor=(0.5, 0.98), ncol=2, frameon=False, fontsize=11)
+        number = 11 if dataset == "tg" else 16
+        save(fig, f"figS{number}_estimated_vs_observed_error_{dataset}")
 
 
 # --- Figure 4: explainability ---------------------------------------------------
-
-# Effective mobility (Xie et al., Nat. Commun. 2020, 11, 893): heavy-atom average of atomic
-# mobilities — 1 for flexible single-bonded atoms, a = 0.6 for aromatic ring atoms (1.2a in
-# 5-membered aromatic rings) and for double/triple-bonded atoms. Low ζ → high Tg.
-MOBILITY_A = 0.6
-ZETA_RELATED = 0.7  # |Spearman ρ| with ζ above which a descriptor is marked as mobility-related
-
-
-def effective_mobility(smiles: str, constrain_aliphatic_rings: bool = False) -> float:
-    """
-    Effective mobility ζ of a repeat unit or fragment (Xie et al. 2020).
-
-    ``constrain_aliphatic_rings`` is our extension (not in the paper): atoms of
-    non-aromatic rings are also given the constrained mobility ``a``.
-    """
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return np.nan
-    rings = mol.GetRingInfo().AtomRings()
-    values = []
-    for atom in mol.GetAtoms():
-        if atom.GetAtomicNum() == 0:  # [*] attachment points
-            continue
-        if atom.GetIsAromatic():
-            five = any(len(r) == 5 and atom.GetIdx() in r for r in rings)
-            values.append(1.2 * MOBILITY_A if five else MOBILITY_A)
-        elif any(b.GetBondType() in (Chem.BondType.DOUBLE, Chem.BondType.TRIPLE) for b in atom.GetBonds()):
-            values.append(MOBILITY_A)
-        elif constrain_aliphatic_rings and atom.IsInRing():
-            values.append(MOBILITY_A)
-        else:
-            values.append(1.0)
-    return float(np.mean(values)) if values else np.nan
-
 
 def _collect(node, key: str, out: dict) -> None:
     if isinstance(node, dict):
@@ -595,18 +675,6 @@ def _collect(node, key: str, out: dict) -> None:
                     out.setdefault(frag, []).extend(vals if isinstance(vals, list) else [vals])
             else:
                 _collect(v, key, out)
-
-
-def _training_polymers() -> pd.DataFrame:
-    """Tg training polymers with both ζ variants."""
-    data_cfg, _ = configs(RESULTS / "tg_random")
-    data = load_training_dataset(RESULTS / "tg_random", data_cfg)
-    smiles = data[data_cfg.smiles_cols[0]]
-    return pd.DataFrame({
-        "Tg": data[data_cfg.target_variable_col],
-        "zeta": smiles.map(effective_mobility),
-        "zeta_rings": smiles.map(lambda m: effective_mobility(m, True)),
-    }, index=data.index)
 
 
 def fig4_explainability() -> None:
@@ -625,9 +693,6 @@ def fig4_explainability() -> None:
         "importance": [shap[f].abs().mean() for f in feats],
         "direction": [spearmanr(x[f], shap[f]).statistic if x[f].nunique() > 1 else 0 for f in feats],
     }).sort_values("importance", ascending=False).head(12)
-    # How closely each descriptor tracks ζ across the training polymers
-    polymers = _training_polymers()
-    s["rho_zeta"] = [spearmanr(values.loc[polymers.index, f], polymers["zeta"]).statistic for f in s["feature"]]
 
     attrs: dict[str, list[float]] = {}
     _collect(json.loads(mask_file.read_text()).get("GCN", {}), "brics", attrs)
@@ -638,118 +703,126 @@ def fig4_explainability() -> None:
             continue
         rows.append({"fragment": frag, "n": len(vals), "attr": float(np.mean(vals)),
                      "se": float(np.std(vals) / np.sqrt(len(vals))),
-                     "zeta": effective_mobility(frag), "zeta_rings": effective_mobility(frag, True),
                      "aliphatic_ring": any(not a.GetIsAromatic() and a.IsInRing() for a in mol.GetAtoms())})
     f = pd.DataFrame(rows).sort_values("attr")
 
-    fig = plt.figure(figsize=(7.2, 9.0))
-    outer = fig.add_gridspec(3, 1, height_ratios=[1.15, 0.7, 1], hspace=0.32, top=0.94)
-    top_row = outer[0].subgridspec(1, 2, width_ratios=[1, 1.1], wspace=0.55)
-    bottom = outer[2].subgridspec(1, 2, wspace=0.3)
+    # Fragments with >= 2 heavy atoms: flexibility (rotatable bonds) and polarity (heteroatoms)
+    f = f[[Chem.MolFromSmiles(fr).GetNumHeavyAtoms() >= 2 for fr in f["fragment"]]].copy()
+    f["rot"] = f["fragment"].map(rotatable_bonds)
+    f["rot_per"] = f["rot"] / [Chem.MolFromSmiles(fr).GetNumHeavyAtoms() for fr in f["fragment"]]
+    f["aromatic"] = [any(a.GetIsAromatic() for a in Chem.MolFromSmiles(fr).GetAtoms()) for fr in f["fragment"]]
 
-    # (a) SHAP
-    ax = fig.add_subplot(top_row[0, 0])
-    ys = np.arange(len(s))[::-1]
-    ax.barh(ys, s["importance"], color=[POS if d > 0 else NEG for d in s["direction"]], height=0.65)
-    for y, (_, r) in zip(ys, s.iterrows()):
-        related = abs(r["rho_zeta"]) > ZETA_RELATED
-        ax.text(r["importance"], y, f" {r['direction']:+.2f}" + ("  ζ" if related else ""), va="center",
-                fontsize=6, color=INK if related else MUTED, fontweight="bold" if related else "normal")
-    ax.set_yticks(ys, s["feature"])
-    ax.set_xlabel("mean |SHAP| (scaled Tg)")
-    ax.set_xlim(0, s["importance"].max() * 1.6)
-    ax.set_title("RF · RDKit: SHAP (top 12)", loc="left")
-    fig.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=POS, label="raises Tg"),
-                        plt.Rectangle((0, 0), 1, 1, color=NEG, label="lowers Tg")],
-               frameon=False, loc="upper center", ncols=2, bbox_to_anchor=(0.5, 0.995))
-    panel(ax, "a")
+    big = {"font.size": 9, "axes.labelsize": 9.5, "axes.titlesize": 9.5, "xtick.labelsize": 8.5,
+           "ytick.labelsize": 8.5, "legend.fontsize": 8.5}
+    with plt.rc_context(big):
+        fig = plt.figure(figsize=(7.2, 9.8))
+        outer = fig.add_gridspec(3, 1, height_ratios=[1.1, 0.5, 1.0], hspace=0.26, top=0.925, bottom=0.065)
+        top_row = outer[0].subgridspec(1, 2, width_ratios=[1, 1.1], wspace=0.62)
+        bottom = outer[2].subgridspec(1, 2, wspace=0.3)
 
-    # (b) fragments F1 (highest) … F12 (lowest)
-    ax = fig.add_subplot(top_row[0, 1])
-    top = pd.concat([f.tail(6), f.head(6)]).sort_values("attr", ascending=False).reset_index(drop=True)
-    top["tag"] = [f"F{i + 1}" for i in range(len(top))]
-    ys = np.arange(len(top))[::-1]
-    ax.barh(ys, top["attr"], xerr=top["se"], color=[POS if a > 0 else NEG for a in top["attr"]], height=0.65,
-            error_kw={"elinewidth": 0.6, "ecolor": MUTED})
-    ax.set_yticks(ys, [f"{t}  (n = {n})" for t, n in zip(top["tag"], top["n"])])
-    ax.axvline(0, color=INK, lw=0.6)
-    ax.set_xlabel("mean masking attribution (scaled Tg)")
-    ax.set_title("GCN: BRICS fragments, 6 highest / 6 lowest", loc="left")
-    panel(ax, "b")
+        # (a) SHAP
+        ax = fig.add_subplot(top_row[0, 0])
+        ys = np.arange(len(s))[::-1]
+        ax.barh(ys, s["importance"], color=[POS if d > 0 else NEG for d in s["direction"]], height=0.65)
+        ax.set_yticks(ys, s["feature"])
+        ax.set_xlabel("mean |SHAP| (scaled Tg)")
+        ax.set_xlim(0, s["importance"].max() * 1.08)
+        ax.set_title("RF · RDKit: SHAP (top 12)", loc="left")
+        fig.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=POS, label="raises Tg"),
+                            plt.Rectangle((0, 0), 1, 1, color=NEG, label="lowers Tg")],
+                   frameon=False, loc="upper center", ncols=2, bbox_to_anchor=(0.5, 1.0))
+        panel(ax, "a", 12)
 
-    # Structures (RDKit); tags and ζ are written by matplotlib below each cell
-    opts = Draw.MolDrawOptions()
-    opts.legendFontSize = 34
-    opts.legendFraction = 0.3
-    opts.bondLineWidth = 3
-    opts.fixedBondLength = 48
-    opts.minFontSize = 26
-    opts.padding = 0.08
-    img = Draw.MolsToGridImage([Chem.MolFromSmiles(fr) for fr in top["fragment"]], molsPerRow=6,
-                               subImgSize=(330, 250), returnPNG=False, drawOptions=opts,
-                               legends=[" "] * len(top))  # reserve space for the labels
-    ax = fig.add_subplot(outer[1])
-    ax.imshow(np.asarray(img), interpolation="lanczos")
-    ax.axis("off")
-    for i, r in top.iterrows():
-        x, y0 = (i % 6 + 0.5) / 6, 1 - (i // 6 + 1) * 0.5
-        zeta = f"ζ = {r['zeta']:.2f}" + (f" ({r['zeta_rings']:.2f})" if abs(r["zeta"] - r["zeta_rings"]) > 1e-9 else "")
-        ax.text(x, y0 + 0.1, r["tag"], transform=ax.transAxes, ha="center", fontsize=7, fontweight="bold")
-        ax.text(x, y0 + 0.02, zeta, transform=ax.transAxes, ha="center", fontsize=6, color=MUTED)
-    for y, label, colour in [(0.75, "raise Tg", POS), (0.25, "lower Tg", NEG)]:
-        ax.text(-0.012, y, label, transform=ax.transAxes, rotation=90, ha="right", va="center",
-                fontsize=7, color=colour, fontweight="bold")
+        # (b) fragments F1 (highest) … F12 (lowest)
+        ax = fig.add_subplot(top_row[0, 1])
+        top = pd.concat([f.tail(6), f.head(6)]).sort_values("attr", ascending=False).reset_index(drop=True)
+        top["tag"] = [f"F{i + 1}" for i in range(len(top))]
+        ys = np.arange(len(top))[::-1]
+        ax.barh(ys, top["attr"], xerr=top["se"], color=[POS if a > 0 else NEG for a in top["attr"]], height=0.65,
+                error_kw={"elinewidth": 0.6, "ecolor": MUTED})
+        ax.set_yticks(ys, [f"{t}  (n = {n})" for t, n in zip(top["tag"], top["n"])])
+        ax.axvline(0, color=INK, lw=0.6)
+        ax.set_xlabel("mean masking attribution (scaled Tg)")
+        ax.set_title("GCN: 6 highest and 6 lowest\nBRICS fragments", loc="left")
+        panel(ax, "b", 12)
 
-    # (c, d) attribution vs effective mobility, paper's rules and our extension
-    tagged = dict(zip(top["fragment"], top["tag"]))
-    for k, (col, title) in enumerate([("zeta", "ζ, Xie et al. rules"),
-                                      ("zeta_rings", "ζ, aliphatic ring atoms constrained")]):
-        ax = fig.add_subplot(bottom[0, k])
-        for ring, colour, marker, label in [(False, REP_COLOURS["graph"], "o", "no aliphatic ring"),
-                                            (True, DIST_STYLE["Euclidean"][0], "D", "contains aliphatic ring")]:
-            d = f[f["aliphatic_ring"] == ring]
-            ax.scatter(d[col], d["attr"], s=np.clip(d["n"] / 3, 8, 70), color=colour, marker=marker,
-                       ec=INK, lw=0.3, alpha=0.85, label=label, zorder=3)
-        for _, r in f[f["fragment"].isin(tagged) & f["aliphatic_ring"]].iterrows():
-            dy = {"F2": 4, "F4": -4}.get(tagged[r["fragment"]], 0)
-            ax.annotate(tagged[r["fragment"]], (r[col], r["attr"]), xytext=(5, dy), textcoords="offset points",
-                        fontsize=6, color=INK, va="center")
-        res = spearmanr(f[col], f["attr"])
+        # Structures (RDKit); the F tags are written by matplotlib below each cell
+        opts = Draw.MolDrawOptions()
+        opts.legendFontSize = 34
+        opts.legendFraction = 0.3
+        opts.bondLineWidth = 3
+        opts.fixedBondLength = 48
+        opts.minFontSize = 26
+        opts.padding = 0.08
+        img = Draw.MolsToGridImage([Chem.MolFromSmiles(fr) for fr in top["fragment"]], molsPerRow=6,
+                                   subImgSize=(330, 250), returnPNG=False, drawOptions=opts,
+                                   legends=[" "] * len(top))  # reserve space for the labels
+        ax = fig.add_subplot(outer[1])
+        ax.imshow(np.asarray(img), interpolation="lanczos")
+        ax.axis("off")
+        for i, r in top.iterrows():
+            x, y0 = (i % 6 + 0.5) / 6, 1 - (i // 6 + 1) * 0.5
+            ax.text(x, y0 + 0.06, r["tag"], transform=ax.transAxes, ha="center", fontsize=10, fontweight="bold")
+        for y, label, colour in [(0.75, "raise Tg", POS), (0.25, "lower Tg", NEG)]:
+            ax.text(-0.012, y, label, transform=ax.transAxes, rotation=90, ha="right", va="center",
+                    fontsize=9, color=colour, fontweight="bold")
+
+        # (c) all fragments: attribution vs rotatable bonds; (d) aromatic fragments: vs heteroatom fraction
+        styles = {"acyclic": (REP_COLOURS["graph"], "o"), "aliphatic ring": (DIST_STYLE["Euclidean"][0], "D"),
+                  "aromatic": (DIST_STYLE["Ruzicka"][0], "^")}
+        f["kind"] = np.where(f["aromatic"], "aromatic", np.where(f["aliphatic_ring"], "aliphatic ring", "acyclic"))
+        rng = np.random.default_rng(5)
+        size = lambda n: np.clip(16 + 6 * np.sqrt(n), 16, 150)  # noqa: E731
+        adamantane = top.iloc[0]  # F1
+
+        ax = fig.add_subplot(bottom[0, 0])
+        for kind, (colour, marker) in styles.items():
+            d = f[f["kind"] == kind]
+            ax.scatter(d["rot_per"] + rng.normal(0, 0.008, len(d)), d["attr"], s=size(d["n"]), color=colour, marker=marker,
+                       ec="white", lw=0.5, alpha=0.9, label=kind, zorder=3)
+        fit = np.polyfit(f["rot_per"], f["attr"], 1)
+        xs = np.linspace(0, f["rot_per"].max(), 50)
+        ax.plot(xs, np.polyval(fit, xs), color=MUTED, ls="--", lw=1, zorder=2)
+        ax.annotate(adamantane["tag"], (f.loc[f["fragment"] == adamantane["fragment"], "rot_per"].iloc[0], adamantane["attr"]),
+                    xytext=(7, 0), textcoords="offset points", fontsize=9, fontweight="bold", va="center", color=INK)
+        res = spearmanr(f["rot_per"], f["attr"])
+        ax.text(0.97, 0.97, f"ρ = {res.statistic:+.2f}\np = {res.pvalue:.0e}\nn = {len(f)}", transform=ax.transAxes,
+                ha="right", va="top", fontsize=9)
         ax.axhline(0, color=GRID, lw=0.8, zorder=0)
-        ax.set_xlabel("fragment effective mobility ζ")
-        ax.set_ylabel("mean attribution (scaled Tg)" if k == 0 else "")
-        ax.set_title(f"{title}: ρ = {res.statistic:+.2f}, p = {res.pvalue:.0e}", loc="left", fontsize=7.5)
-        if k == 0:
-            ax.legend(frameon=False, loc="lower left", fontsize=6)
-        panel(ax, "cd"[k])
-    save(fig, "fig4_explainability")
+        ax.set_xlabel("rotatable bonds per heavy atom\nof the fragment")
+        ax.set_ylabel("mean attribution (scaled Tg)")
+        ax.legend(frameon=False, loc="lower left", fontsize=8.5, handletextpad=0.3, borderaxespad=0.2)
+        panel(ax, "c", 12)
 
-    img.save(OUT / "fig4_fragment_structures.png")
-    top[["tag", "fragment", "n", "attr", "se", "zeta", "zeta_rings"]].to_csv(OUT / "fig4_fragment_tags.csv", index=False)
-    s.to_csv(OUT / "fig4_shap_top12.csv", index=False)
-    print("  fig4_fragment_structures")
-    figS_tg_vs_mobility(polymers)
+        # (d) measured Tg of the training polymers vs the same descriptor, on the repeat unit
+        polymers = pd.read_csv(ROOT / "datasets" / "tg_train.csv")
+        smiles = polymers["PSMILES"]
+        polymers["rot_per"] = smiles.map(rotatable_bonds) / smiles.map(heavy_atoms)
+        ax = fig.add_subplot(bottom[0, 1])
+        x, y = polymers["rot_per"], polymers["Tg(K)"]
+        xmax = np.quantile(x, 0.995)  # display range leaves out the 0.5 % most extreme polymers
+        hb = ax.hexbin(x, y, gridsize=32, extent=(x.min(), xmax, y.min(), y.max()), cmap="Blues", bins="log", mincnt=1,
+                       linewidths=0.1, edgecolors="white", zorder=2)
+        cut = pd.cut(x, np.unique(np.quantile(x, np.linspace(0, 1, 11))), include_lowest=True)
+        median = pd.DataFrame({"x": x, "y": y, "bin": cut}).groupby("bin", observed=True).agg(x=("x", "median"), y=("y", "median"))
+        ax.plot(median["x"], median["y"], color=NEW, lw=1.8, marker="o", ms=4, zorder=4, label="median per decile")
+        ax.set_xlim(x.min() - 0.02 * (xmax - x.min()), xmax)
+        res = spearmanr(x, y)
+        p_text = "p < 1e-100" if res.pvalue < 1e-100 else f"p = {res.pvalue:.0e}"
+        ax.text(0.97, 0.97, f"ρ = {res.statistic:+.2f}\n{p_text}\nn = {len(polymers)}", transform=ax.transAxes, ha="right", va="top", fontsize=9)
+        ax.set_xlabel("rotatable bonds per heavy atom\nof the repeat unit")
+        ax.set_ylabel("measured Tg (K)")
+        ax.legend(frameon=False, loc="lower right", fontsize=8.5, borderaxespad=0.2)
+        cax = ax.inset_axes([1.03, 0.05, 0.035, 0.6])  # colour bar outside the axes, without resizing them
+        cb = fig.colorbar(hb, cax=cax)
+        cb.set_label("polymers per bin", fontsize=8.5)
+        panel(ax, "d", 12)
+    save(fig, "fig10_explainability")
 
-
-def figS_tg_vs_mobility(polymers: pd.DataFrame) -> None:
-    """SI: measured Tg of the training polymers vs ζ, with Xie et al.'s equation and a refit."""
-    fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.2), sharey=True)
-    for k, (ax, (col, title)) in enumerate(zip(axes, [("zeta", "ζ, Xie et al. rules"),
-                                                       ("zeta_rings", "ζ, aliphatic ring atoms constrained")])):
-        hb = ax.hexbin(polymers[col], polymers["Tg"], gridsize=35, cmap="Blues", mincnt=1, linewidths=0)
-        z = np.linspace(polymers[col].min(), polymers[col].max(), 50)
-        ax.plot(z, 979 - 1102 * z + 273.15, color=NEW, lw=1.2, ls="--", label="Xie et al. (fit on 32 conjugated polymers)")
-        slope, icpt = np.polyfit(polymers[col], polymers["Tg"], 1)
-        ax.plot(z, icpt + slope * z, color=INK, lw=1.2, label=f"refit: Tg = {icpt:.0f} − {abs(slope):.0f}·ζ (K)")
-        rho = spearmanr(polymers[col], polymers["Tg"]).statistic
-        ax.set_title(f"{title}: ρ = {rho:+.2f}", loc="left", fontsize=8)
-        ax.set_xlabel("repeat-unit effective mobility ζ")
-        ax.set_ylim(100, 760)
-        ax.legend(frameon=False, loc="upper right", fontsize=6)
-        panel(ax, "ab"[k])
-    axes[0].set_ylabel("measured Tg (K)")
-    fig.colorbar(hb, ax=axes, label="polymers", shrink=0.8)
-    save(fig, "figS_tg_vs_mobility")
+    img.save(OUT / "fig10_fragment_structures.png")
+    top[["tag", "fragment", "n", "attr", "se"]].to_csv(OUT / "fig10_fragment_tags.csv", index=False)
+    s.to_csv(OUT / "fig10_shap_top12.csv", index=False)
+    print("  fig10_fragment_structures")
 
 
 # --- Figure 6: molar-ratio ablation -----------------------------------------------
@@ -763,7 +836,9 @@ def fig6_ratio_ablation() -> None:
     gnn = {k: v for k, v in WEIGHTINGS.items() if available(f"snr_gnn_{k}")}
     if not enc and not gnn:
         return
-    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(7.2, 2.9), gridspec_kw={"width_ratios": [2, 1.1]})
+    previous = plt.rcParams.copy()
+    plt.rcParams.update({"font.size": 12, "axes.labelsize": 13, "xtick.labelsize": 12, "ytick.labelsize": 12, "legend.fontsize": 12.5, "axes.titlesize": 14})
+    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(12.2, 4.7), gridspec_kw={"width_ratios": [2, 1.5], "wspace": 0.28})
     models = ["random_forest-morgan", "xgboost-morgan", "linear_regression-morgan",
               "random_forest-rdkit", "xgboost-rdkit", "linear_regression-rdkit"]
     shades = ["#0d366b", "#5598e7", "#cde2fb"]
@@ -774,7 +849,7 @@ def fig6_ratio_ablation() -> None:
             v = np.asarray(r2[m])
             x = i + (j - (len(enc) - 1) / 2) * width
             ax_a.bar(x, v.mean(), width=width * 0.92, color=shades[j], label=label.replace("\n", " ") if i == 0 else None)
-            ax_a.errorbar(x, v.mean(), yerr=v.std(), color=INK, elinewidth=0.6, capsize=0)
+            ax_a.errorbar(x, v.mean(), yerr=v.std(), color=INK, elinewidth=1.1, capsize=0)
     # Significance of each encoding vs ratio-weighted on test R², per model (paired, same splits);
     # the star sits directly above the bar it refers to.
     if "snr_random" in enc:
@@ -786,23 +861,21 @@ def fig6_ratio_ablation() -> None:
                 if j != base and p[base, j] < ALPHA:
                     v = np.asarray(series[lab])
                     x = i + (j - (len(enc) - 1) / 2) * width
-                    ax_a.text(x, max(v.mean() + v.std(), 0) + 0.02, "*", ha="center", va="bottom", fontsize=8)
+                    ax_a.text(x, max(v.mean() + v.std(), 0) + 0.015, "*", ha="center", va="bottom", fontsize=20)
     ax_a.axhline(0, color=INK, lw=0.6)
     ax_a.set_xticks(range(len(models)), [model_label(m) for m in models], rotation=30, ha="right")
     ax_a.set_ylabel("Test R² (mean ± s.d., 10 splits)")
     ax_a.set_ylim(-0.1, 1.08)
-    ax_a.legend(frameon=False, ncols=3, loc="lower center", bbox_to_anchor=(0.5, 1.02))
-    ax_a.text(1.0, -0.42, "* lower R² than ratio-weighted (Nadeau–Bengio, Holm, p < 0.05)", transform=ax_a.transAxes,
-              ha="right", fontsize=6, color=MUTED)
-    panel(ax_a, "a")
+    ax_a.legend(frameon=False, ncols=3, loc="lower center", bbox_to_anchor=(0.5, 1.02), columnspacing=1.2, handlelength=1.3)
+    panel(ax_a, "a", size=17)
 
     if gnn:
         r2 = {lab: per_split(f"snr_gnn_{k}", "r2")["GCN"] for k, lab in gnn.items()}
         for i, (lab, v) in enumerate(r2.items()):
             v = np.asarray(v)
             ax_b.bar(i, v.mean(), color=REP_COLOURS["graph"], width=0.65)
-            ax_b.errorbar(i, v.mean(), yerr=v.std(), color=INK, elinewidth=0.6, capsize=0)
-            ax_b.scatter(np.full(len(v), i) + np.random.default_rng(i).uniform(-0.12, 0.12, len(v)), v, s=4, color=INK, alpha=0.4, lw=0, zorder=3)
+            ax_b.errorbar(i, v.mean(), yerr=v.std(), color=INK, elinewidth=1.1, capsize=0)
+            ax_b.scatter(np.full(len(v), i) + np.random.default_rng(i).uniform(-0.12, 0.12, len(v)), v, s=10, color=INK, alpha=0.4, lw=0, zorder=3)
         # Compact letter display: strategies sharing a letter do not differ (Nadeau–Bengio, Holm, R²)
         p, names = corrected_pvalues(dict(r2), f"snr_gnn_{next(iter(gnn))}")
         order = sorted(range(len(names)), key=lambda i: -np.mean(r2[names[i]]))
@@ -818,30 +891,812 @@ def fig6_ratio_ablation() -> None:
         for i, lab in enumerate(names):
             v = np.asarray(r2[lab])
             letters = "".join("abcdefgh"[k] for k, g in enumerate(groups) if i in g)
-            ax_b.text(i, max(v.max(), v.mean() + v.std()) + 0.03, letters, ha="center", va="bottom", fontsize=7)
+            ax_b.text(i, max(v.max(), v.mean() + v.std()) + 0.03, letters, ha="center", va="bottom", fontsize=15)
         ax_b.set_xticks(range(len(r2)), list(r2))
         ax_b.axhline(0, color=INK, lw=0.6)
         ax_b.set_ylim(-0.1, 1.12)
-        ax_b.text(1.0, -0.42, "same letter: no significant difference", transform=ax_b.transAxes,
-                  ha="right", fontsize=6, color=MUTED)
         ax_b.set_title("GCN monomer weighting", loc="left")
-        panel(ax_b, "b")
+        panel(ax_b, "b", size=17)
     fig.tight_layout()
-    save(fig, "fig6_ratio_ablation")
+    save(fig, "fig11_ratio_ablation")
+    plt.rcParams.update(previous)  # do not leak the larger fonts into the following figures
+
+
+# --- Evaluation outputs: PolyNet's Analyse Results plots ----------------------------
+
+
+class _Canvas:
+    """Stands in for the figure of a PolyNet plot function drawn on a shared canvas."""
+
+    def __init__(self, fig: plt.Figure):
+        self._fig = fig
+
+    def tight_layout(self, *args, **kwargs) -> None:  # the shared layout is set by the caller
+        pass
+
+    def __getattr__(self, name: str):
+        return getattr(self._fig, name)
+
+
+@contextmanager
+def drawn_on(fig: plt.Figure, ax):
+    """Make PolyNet's plot functions draw on ``ax`` of ``fig`` instead of opening a new figure."""
+    with patch.object(plt, "subplots", lambda *a, **k: (_Canvas(fig), ax)):
+        yield
+
+
+def fig_evaluation_outputs() -> None:
+    """PolyNet's evaluation plots (Analyse Results page) for the Tg random splits."""
+    name = "tg_random"
+    if not available(name):
+        return
+    path = RESULTS / name
+    preds = pd.read_csv(path / "ml_results" / "predictions.csv", dtype={"Index": str})
+    test = preds[preds["Set"] == "Test"]  # all 10 test sets
+
+    # Two-row layout, with enough room for the model labels under the lower panels.
+    fig = plt.figure(figsize=(9.0, 8.3))
+    grid = fig.add_gridspec(2, 2, height_ratios=[1, 1.25], hspace=0.58, wspace=0.48,
+                            left=0.10, right=0.98, top=0.96, bottom=0.18)
+    ax_a, ax_c = fig.add_subplot(grid[0, 0]), fig.add_subplot(grid[0, 1])
+    ax_b, ax_d = fig.add_subplot(grid[1, 0]), fig.add_subplot(grid[1, 1])
+    ax_d.set_box_aspect(1)  # square cells
+
+    # a) parity plot of the 10 test sets, two representations of the same algorithm
+    models = ["random_forest-morgan", "random_forest-rdkit"]
+    labels = {m: prettify_label(m, abbreviate=True) for m in models}
+    frame = pd.concat(
+        [pd.DataFrame({"true": test["True Tg"], "pred": test[f"{m} Predicted Tg"], "model": labels[m]}) for m in models]
+    )
+    palette = {labels[m]: REP_COLOURS[model_parts(m)[1]] for m in models}
+    with drawn_on(fig, ax_a):
+        plot_parity(frame["true"], frame["pred"], hue=frame["model"], palette=palette, point_size=6,
+                    border_color="white", x_label="True Tg (K)", y_label="Predicted Tg (K)",
+                    x_label_fontsize=11, y_label_fontsize=11, tick_size=10, legend_fontsize=9.5)
+    for points in ax_a.collections:
+        points.set_alpha(0.6)
+        points.set_linewidth(0.2)
+    ax_a.legend(loc="upper left", fontsize=9.5, frameon=True, facecolor="white", edgecolor="#d0d0d0",
+                framealpha=1.0, labelcolor="#444444")
+
+    # c) box plot of the test MAE of every model over the 10 splits (best model first)
+    mae = per_split(name)
+    order = sorted(mae, key=lambda m: np.mean(mae[m]))
+    mae = {m: mae[m] for m in order}
+    display = [prettify_label(m, abbreviate=True) for m in order]
+    with drawn_on(fig, ax_b):
+        plot_bootstrap_boxplots({d: mae[m] for d, m in zip(display, order)}, metric_name="MAE (K)",
+                                title="", x_label_fontsize=10, y_label_fontsize=11, tick_size=10)
+    ax_b.tick_params(axis="x", labelsize=9.5)
+
+    # b) GCN learning curve from the first Tg random split. The checkpoint retains
+    # the exact losses used in PolyNet's own learning-curve PNG.
+    model_path = path / "ml_results" / "models" / "GCN_1.pt"
+    model = torch.load(model_path, map_location="cpu", weights_only=False)
+    epochs = np.arange(1, len(model.losses[0]) + 1)
+    for losses, label, colour in zip(
+        model.losses, ("Training", "Validation", "Test"),
+        (REP_COLOURS["morgan"], REP_COLOURS["rdkit"], REP_COLOURS["polymetrix"]),
+    ):
+        ax_c.plot(epochs, losses, color=colour, linewidth=1.8, label=label)
+    ax_c.set(xlim=(1, len(epochs)), xlabel="Epoch", ylabel="Loss (standardised Tg)")
+    ax_c.tick_params(labelsize=10)
+    ax_c.xaxis.label.set_size(11)
+    ax_c.yaxis.label.set_size(11)
+    ax_c.grid(alpha=0.55)
+    ax_c.legend(title="GCN, split 1", ncol=1, loc="upper right", fontsize=10, title_fontsize=10,
+                frameon=True, facecolor="white", edgecolor="#d0d0d0")
+
+    # d) pairwise p-values of the same MAE distributions (Nadeau-Bengio, Holm correction)
+    p, names = corrected_pvalues(mae, name)
+    with drawn_on(fig, ax_d):
+        plot_pvalue_matrix(p, display, decimals=3, title="", x_label_fontsize=10, y_label_fontsize=10, tick_size=10)
+    # The upper triangle and diagonal are masked, so the first row and last column are empty: crop them
+    n = len(display)
+    ax_d.set_xlim(0, n - 1)
+    ax_d.set_ylim(n, 1)
+    ax_d.set_xticks(np.arange(n - 1) + 0.5, display[:-1], fontsize=10, rotation=45, ha="right")
+    ax_d.set_yticks(np.arange(1, n) + 0.5, display[1:], fontsize=10, rotation=0)
+    ax_d.tick_params(length=0)
+
+    for ax, letter in ((ax_a, "a"), (ax_c, "b"), (ax_b, "c")):
+        ax.text(-0.12, 1.04, letter, transform=ax.transAxes, fontsize=15, fontweight="bold", va="bottom")
+    ax_d.text(-0.12, 1.04, "d", transform=ax_d.transAxes, fontsize=15, fontweight="bold", va="bottom")
+    save(fig, "fig4_evaluation_outputs")
+
+
+# --- Explainability outputs: PolyNet's explanation plots ---------------------------
+# The explanations computed by `polynet run configs/snr_explain.yaml` are re-drawn from
+# PolyNet's saved results (the same re-rendering the GUI offers on the Analyse Results page),
+# at the size they have in the figure.
+
+EXPLAIN_EXPERIMENT = "snr_explain"
+EXPLAIN_SAMPLE = "365"  # polymer explained locally (local_explain_* in the config)
+EXPLAIN_NEG, EXPLAIN_POS = "#40bcde", "#e64747"  # PolyNet's default attribution colours
+DPI = 300
+
+
+def rasterise(fig: plt.Figure, width: float | None = None, height: float | None = None, font_scale: float = 1.0,
+              tight: bool = True) -> np.ndarray:
+    """Draw a PolyNet figure at a given size (optionally scaling its text) and return it as an image."""
+    from io import BytesIO
+
+    if width is not None:
+        fig.set_size_inches(width, height)
+    for text in fig.findobj(matplotlib.text.Text):
+        text.set_fontsize(text.get_fontsize() * font_scale)
+    if tight:
+        try:
+            fig.tight_layout()
+        except Exception:  # noqa: BLE001 - some native plots (colour bars) are not tight-layout friendly
+            pass
+    buffer = BytesIO()
+    fig.savefig(buffer, format="png", dpi=DPI, facecolor="white")
+    plt.close(fig)
+    buffer.seek(0)
+    return plt.imread(buffer, format="png")[..., :3]
+
+
+def trimmed(img: np.ndarray, pad: int = 8) -> np.ndarray:
+    """Image without its white margins."""
+    ink = np.where((img < 0.98).any(axis=2))
+    top, bottom, left, right = ink[0].min(), ink[0].max(), ink[1].min(), ink[1].max()
+    return img[max(top - pad, 0): bottom + pad, max(left - pad, 0): right + pad]
+
+
+class Canvas:
+    """Figure laid out in inches: images are placed at their physical size."""
+
+    def __init__(self, width: float, height: float):
+        self.fig = plt.figure(figsize=(width, height))
+        self.width, self.height = width, height
+
+    def axes(self, x: float, y: float, w: float, h: float):
+        """Axes with its lower-left corner at (x, y) inches from the figure's lower-left."""
+        return self.fig.add_axes([x / self.width, y / self.height, w / self.width, h / self.height])
+
+    def image(self, img: np.ndarray, x: float, y: float, w: float | None = None):
+        """Place an image with its top-left corner at (x, top - y); width ``w`` or its native size."""
+        w = w if w is not None else img.shape[1] / DPI
+        h = w * img.shape[0] / img.shape[1]
+        ax = self.axes(x, self.height - y - h, w, h)
+        ax.imshow(img, interpolation="lanczos")
+        ax.axis("off")
+        return ax, h
+
+    def letter(self, letter: str, x: float, y: float) -> None:
+        self.fig.text(x / self.width, 1 - y / self.height, letter, fontsize=13, fontweight="bold", va="top")
+
+
+def set_fonts(fig: plt.Figure, tick: float, label: float, title: float, ytick: float | None = None) -> None:
+    """Explicit text sizes (pt) on every axes of a PolyNet/shap figure, including colour bars."""
+    for ax in fig.axes:
+        ax.tick_params(axis="x", labelsize=tick)
+        ax.tick_params(axis="y", labelsize=ytick or tick)
+        ax.xaxis.label.set_size(label)
+        ax.yaxis.label.set_size(label)
+        ax.title.set_size(title)
+
+
+def molecule_tiles(img: np.ndarray) -> list[np.ndarray]:
+    """Per-monomer images of a PolyNet local-explanation heatmap (its colour bar is dropped)."""
+    ink = (img < 0.98).any(axis=2)
+    columns = np.where(ink.any(axis=0))[0]
+    molecules = img[:, : columns[np.where(np.diff(columns) > 60)[0][-1]] + 1]  # left of the colour bar
+    ink = (molecules < 0.98).any(axis=2)
+    tiles = []
+    rows = np.where(ink.any(axis=1))[0]
+    for band in np.split(rows, np.where(np.diff(rows) > 40)[0] + 1):
+        strip = molecules[band.min(): band.max() + 1]
+        cols = np.where((strip < 0.98).any(axis=(0, 2)))[0]
+        for group in np.split(cols, np.where(np.diff(cols) > 60)[0] + 1):
+            tiles.append(trimmed(strip[:, group.min(): group.max() + 1], pad=6))
+    return tiles
+
+
+def fragment_structures(table: pd.DataFrame, tag_colors: dict) -> np.ndarray:
+    """PolyNet's fragment structure figure (F tag under each structure), as the GUI exports it.
+
+    Fragments are fragments of a polymer, so their open bonds are left open: atoms get no
+    implicit hydrogens (the GUI fills them, drawing the fragment "O" as water).
+    """
+    from unittest.mock import patch
+
+    from polynet.explainability import fragment_figures
+    from polynet.explainability.fragment_figures import FragmentGridOptions, fragment_structure_png
+
+    original = fragment_figures._fragment_molecule
+
+    def open_valences(fragment):
+        mol = original(fragment)
+        for atom in mol.GetAtoms():
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(0)
+        return mol
+
+    options = FragmentGridOptions(columns=5, mol_width_mm=34, mol_height_mm=21, horizontal_gap_mm=0.5,
+                                  vertical_gap_mm=0.5, atom_font_pt=8, tag_font_pt=10, bond_length_mm=4.5)
+    with patch.object(fragment_figures, "_fragment_molecule", open_valences):
+        png = fragment_structure_png(table, options, DPI, tag_colors)
+    from io import BytesIO
+
+    return trimmed(plt.imread(BytesIO(png), format="png")[..., :3])
+
+
+def figS_fragments() -> None:
+    """The twelve fragments F1–F12 of fig10_explainability b: structure, tag, mean attribution ± s.e.m. and
+    number of occurrences (the table written by fig4_explainability)."""
+    file = OUT / "fig10_fragment_tags.csv"
+    if not file.exists():
+        return
+    from io import BytesIO
+
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    table = pd.read_csv(file)
+    columns = 4
+    rows = int(np.ceil(len(table) / columns))
+    fig, axes = plt.subplots(rows, columns, figsize=(7.2, 5.4), gridspec_kw={"hspace": 0.5, "wspace": 0.04})
+    for ax in axes.ravel():
+        ax.axis("off")
+    for ax, row in zip(axes.ravel(), table.itertuples()):
+        mol = Chem.MolFromSmiles(row.fragment)
+        for atom in mol.GetAtoms():  # fragments of a chain: open valences stay open (no implicit hydrogens)
+            atom.SetNoImplicit(True)
+            atom.SetNumExplicitHs(0)
+        drawer = rdMolDraw2D.MolDraw2DCairo(1500, 800)  # same scale for every fragment: bond length is fixed
+        options = drawer.drawOptions()
+        options.fixedBondLength = 112
+        options.bondLineWidth = 8
+        options.baseFontSize = 1.5
+        options.padding = 0.02
+        drawer.DrawMolecule(mol)
+        drawer.FinishDrawing()
+        ax.imshow(plt.imread(BytesIO(drawer.GetDrawingText()), format="png")[..., :3], interpolation="lanczos")
+        colour = POS if row.attr > 0 else NEG
+        ax.set_title(row.tag, fontsize=16, fontweight="bold", color=colour, pad=2)
+        ax.text(0.5, 0.0, f"{row.attr:+.2f} ± {row.se:.2f}\nn = {row.n}", transform=ax.transAxes, ha="center", va="top",
+                fontsize=11, color=INK, linespacing=1.2)
+    save(fig, "figS_fragments")
+
+
+def fig_explain_gnn() -> None:
+    """GNN explanations of PolyNet (chemistry masking on BRICS fragments): global and local."""
+    from polynet.explainability.explain import render_cached_global_attribution
+    from polynet.explainability.fragment_figures import fragment_label_table
+    from polynet.explainability.visualization import (
+        attribution_fragment_colors,
+        get_cmap,
+        ordered_attribution_fragments,
+        plot_attribution_distribution,
+    )
+
+    folder = RESULTS / EXPLAIN_EXPERIMENT / "explanations"
+    if not (folder / "explanation.json").exists():
+        return
+    cache = json.loads((folder / "explanation.json").read_text())
+    cache.pop("_masking_cache_version", None)
+    model = "GCN_1"  # the explained model: GCN of split 1
+    test_ids = list(cache["GCN"]["1"])
+    top_n = 10
+    attributions = render_cached_global_attribution(cache, [model], test_ids, top_n=top_n).attribution_dict
+    plt.close("all")
+
+    # Global explanation, rows tagged F1... (PolyNet's stable tags); structures go in panel c
+    labels = fragment_label_table(attributions)
+    ridge_fig = plot_attribution_distribution(
+        attributions, figsize=(4.3, 4.8), neg_color=EXPLAIN_NEG, pos_color=EXPLAIN_POS, top_n=top_n,
+        fragment_labels=dict(zip(labels["Fragment"], labels["Tag"])))
+    for text in ridge_fig.findobj(matplotlib.text.Text):
+        if text.get_fontweight() == "bold":  # fragment tags
+            text.set_fontsize(10)
+    ridge = trimmed(rasterise(ridge_fig, font_scale=0.9))
+
+    # Structure key, in the order of the distributions and with their colours
+    shown = ordered_attribution_fragments(attributions, top_n)
+    key = labels.set_index("Fragment").loc[shown].reset_index()[["Tag", "SMARTS", "Fragment"]]
+    colours = attribution_fragment_colors(attributions, "ridge", top_n, EXPLAIN_NEG, EXPLAIN_POS)
+    structures = fragment_structures(key, colours)
+
+    # Local explanation of one copolymer: a tile per monomer with its molar fraction
+    tiles = molecule_tiles(plt.imread(folder / f"{EXPLAIN_SAMPLE}_heatmap.png")[..., :3])
+    data = pd.read_csv(ROOT / "datasets" / "snr_train.csv", dtype={"ID": str}).set_index("ID").loc[EXPLAIN_SAMPLE]
+    fractions = [data[f"ratio_{i}"] for i in range(1, 7) if data[f"ratio_{i}"] > 0]
+
+    canvas = Canvas(7.2, 7.3)
+    canvas.letter("a", 0.05, 0.1)
+    canvas.image(ridge, 0.05, 0.3, w=ridge.shape[1] / DPI)
+    canvas.letter("b", 4.35, 0.1)
+    top, tile_w, gap, bottom = 0.3, 2.0, 0.05, 5.0
+    tile_h = (bottom - top - gap * (len(tiles) - 1)) / len(tiles)
+    for tile, fraction in zip(tiles, fractions):
+        w = min(tile_w, tile_h * tile.shape[1] / tile.shape[0])
+        ax, h = canvas.image(tile, 4.5 + (tile_w - w) / 2, top + (tile_h - w * tile.shape[0] / tile.shape[1]) / 2, w=w)
+        ax.text(-0.02, 0.95, f"{fraction:.0%}", transform=ax.transAxes, fontsize=9, va="top", ha="right", color=INK)
+        top += tile_h + gap
+    colour = canvas.axes(6.75, 1.4, 0.14, 2.3)
+    colour.imshow(np.linspace(1, -1, 256)[:, None], aspect="auto", cmap=get_cmap(EXPLAIN_NEG, EXPLAIN_POS),
+                  extent=[0, 1, -1, 1], vmin=-1, vmax=1)
+    colour.set_xticks([])
+    colour.yaxis.tick_right()
+    colour.set_yticks([-1, -0.5, 0, 0.5, 1])
+    colour.set_ylabel("Attribution", fontsize=9)
+    colour.yaxis.set_label_position("left")
+    colour.tick_params(labelsize=8)
+
+    canvas.letter("c", 0.05, 5.15)
+    canvas.image(structures, 0.1, 5.4, w=min(7.0, structures.shape[1] / DPI))
+    save(canvas.fig, "fig5_explain_gnn")
+
+
+def tml_cache() -> tuple[dict, dict, list[str]]:
+    root = RESULTS / EXPLAIN_EXPERIMENT
+    shap_values = pd.read_csv(root / "explanations" / "shap_rdkit.csv", dtype={"sample_id": str})
+    cache = {"rdkit": shap_values.drop(columns="shap_cache_version", errors="ignore")}
+    descriptors = pd.read_csv(root / "representation" / "Descriptors" / "rdkit.csv", index_col=0)
+    descriptors.index = descriptors.index.astype(str)
+    return cache, {"rdkit": descriptors}, sorted(cache["rdkit"]["sample_id"].unique())
+
+
+def fig_explain_tml() -> None:
+    """SHAP explanations of PolyNet for a traditional ML model: global and local."""
+    from polynet.config.enums import ProblemType, ShapGlobalPlotType
+    from polynet.explainability.shap_explain import (
+        render_cached_global_shap_attribution,
+        render_cached_local_shap_attribution,
+    )
+
+    if not (RESULTS / EXPLAIN_EXPERIMENT / "explanations" / "shap_rdkit.csv").exists():
+        return
+    cache, descriptors, test_ids = tml_cache()
+    model = ["random_forest-rdkit_1"]  # the explained model: random forest on RDKit descriptors, split 1
+    global_fig = render_cached_global_shap_attribution(
+        cache, model, descriptors, test_ids, ProblemType.Regression, neg_color=EXPLAIN_NEG, pos_color=EXPLAIN_POS,
+        top_n=8, plot_type=ShapGlobalPlotType.Beeswarm)["rdkit"].figure
+    local_fig = render_cached_local_shap_attribution(
+        cache, model, descriptors, [EXPLAIN_SAMPLE], ProblemType.Regression, neg_color=EXPLAIN_NEG,
+        pos_color=EXPLAIN_POS, max_display=9)["rdkit"][0].figure  # eight features plus the aggregate remainder
+    glob = trimmed(rasterise(global_fig, 3.9, 4.1, font_scale=0.65))
+    local = trimmed(rasterise(local_fig, 3.9, 4.1, font_scale=0.65))
+
+    canvas = Canvas(7.2, 4.2)
+    canvas.letter("a", 0.05, 0.05)
+    canvas.image(glob, 0.05, 0.3)
+    canvas.letter("b", 3.7, 0.05)
+    canvas.image(local, 3.75, 0.3)
+    save(canvas.fig, "fig6_explain_tml")
+
+
+def figS_tg_vs_size_fsp3() -> None:
+    """Measured Tg of the Tg training polymers vs the total number of atoms and the fraction of sp3
+    carbons (Fsp3) of the repeat unit, and how the two flexibility descriptors relate (rotatable
+    bonds per heavy atom vs Fsp3). Hexagonal-bin densities on a log scale; the orange line is the
+    median of the y variable per decile of the x variable."""
+    file = ROOT / "datasets" / "tg_train.csv"
+    if not file.exists():
+        return
+    data = pd.read_csv(file)
+    smiles = data["PSMILES"]
+    data["atoms"] = smiles.map(total_atoms)
+    data["fsp3"] = smiles.map(fraction_csp3)
+    data["rot_per"] = smiles.map(rotatable_bonds) / smiles.map(heavy_atoms)
+    tg = "Tg(K)"
+
+    def decile_curve(x, y):
+        cut = pd.cut(x, np.unique(np.quantile(x, np.linspace(0, 1, 11))), include_lowest=True)
+        m = pd.DataFrame({"x": x, "y": y, "bin": cut}).groupby("bin", observed=True).agg(x=("x", "median"), y=("y", "median"))
+        return m["x"].to_numpy(), m["y"].to_numpy()
+
+    def robust_sd(v):
+        return 1.4826 * np.median(np.abs(v - np.median(v)))
+
+    # Polymers rich in sp3 carbon (Fsp3 >= 0.7) that are off the median line in both b and c: a higher
+    # Tg than expected for their Fsp3 (b) and fewer rotatable bonds than expected (c), i.e. rigid
+    # saturated units such as bicyclic and cage rings. Off the line = beyond 1.5 robust SD (MAD).
+    residual_tg = data[tg] - np.interp(data["fsp3"], *decile_curve(data["fsp3"], data[tg]))
+    residual_rot = data["rot_per"] - np.interp(data["fsp3"], *decile_curve(data["fsp3"], data["rot_per"]))
+    rich = data["fsp3"] >= 0.7
+    data["shared"] = rich & (residual_tg > 1.5 * robust_sd(residual_tg[rich])) & (residual_rot < -1.5 * robust_sd(residual_rot[rich]))
+    shared_table = data.loc[data["shared"], ["ID", "PSMILES", tg, "fsp3", "rot_per"]].assign(
+        tg_above_median_line=residual_tg[data["shared"]], rot_per_below_median_line=-residual_rot[data["shared"]],
+        aliphatic_rings=[rdMolDescriptors.CalcNumAliphaticRings(Chem.MolFromSmiles(m)) for m in data.loc[data["shared"], "PSMILES"]],
+    ).sort_values("tg_above_median_line", ascending=False)
+    shared_table.to_csv(ROOT / "analysis" / "tg_high_fsp3_shared_outliers.csv", index=False)  # the purple points
+    panels = [("atoms", tg, "total atoms in the repeat unit\n(including hydrogens)", "measured Tg (K)"),
+              ("fsp3", tg, "fraction of sp3 carbons (Fsp3)\nof the repeat unit", "measured Tg (K)"),
+              ("fsp3", "rot_per", "fraction of sp3 carbons (Fsp3)\nof the repeat unit", "rotatable bonds per heavy atom\nof the repeat unit")]
+    with plt.rc_context({"font.size": 13, "axes.labelsize": 14, "xtick.labelsize": 13, "ytick.labelsize": 13, "legend.fontsize": 12.5}):
+        fig, axes = plt.subplots(1, 3, figsize=(14.0, 5.2), gridspec_kw={"wspace": 0.62, "bottom": 0.27, "top": 0.95, "left": 0.065, "right": 0.985})
+        for ax, (xcol, ycol, xlabel, ylabel), letter in zip(axes, panels, "abc"):
+            d = data.dropna(subset=[xcol, ycol])
+            x, y = d[xcol], d[ycol]
+            xmax = np.quantile(x, 0.995)  # the display range leaves out the 0.5 % most extreme polymers
+            ymax = np.quantile(y, 0.995) if ycol == "rot_per" else y.max()  # Tg is shown in full
+            hb = ax.hexbin(x, y, gridsize=34, extent=(x.min(), xmax, y.min(), ymax), cmap="Blues", bins="log", mincnt=1,
+                           linewidths=0.1, edgecolors="white", zorder=2)
+            cut = pd.cut(x, np.unique(np.quantile(x, np.linspace(0, 1, 11))), include_lowest=True)
+            median = pd.DataFrame({"x": x, "y": y, "bin": cut}).groupby("bin", observed=True).agg(x=("x", "median"), y=("y", "median"))
+            ax.plot(median["x"], median["y"], color=NEW, lw=1.8, marker="o", ms=4, zorder=4, label="median per decile")
+            ax.set_xlim(x.min() - 0.02 * (xmax - x.min()), xmax)
+            ax.set_ylim(y.min() - 0.02 * (ymax - y.min()), ymax)
+            if letter != "a":
+                shared = d[d["shared"]]
+                ax.scatter(shared[xcol], shared[ycol], s=26, color=DIST_STYLE["Euclidean"][0], ec="white", lw=0.4, zorder=5,
+                           label=f"off the line in b, c (n = {int(data['shared'].sum())})")
+            res = spearmanr(x, y)
+            p_text = "p < 1e-100" if res.pvalue < 1e-100 else f"p = {res.pvalue:.0e}"
+            right = letter != "c"  # in c the dense band runs to the top right
+            ax.text(0.97 if right else 0.03, 0.97, f"ρ = {res.statistic:+.2f}\n{p_text}\nn = {len(d)} polymers", transform=ax.transAxes,
+                    ha="right" if right else "left", va="top", fontsize=13,
+                    bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": "none", "alpha": 0.85}, zorder=6)
+            ax.set_xlabel(xlabel)
+            ax.set_ylabel(ylabel)
+            ax.text(-0.16, 1.04, letter, transform=ax.transAxes, fontsize=17, fontweight="bold", va="bottom")
+            cb = fig.colorbar(hb, ax=ax, shrink=0.8, pad=0.02, aspect=22)
+            cb.set_label("polymers per bin", fontsize=13)
+            cb.ax.tick_params(labelsize=12)
+        handles = [h for h, _ in zip(*axes[2].get_legend_handles_labels())]
+        labels = axes[2].get_legend_handles_labels()[1]
+        fig.legend(handles, labels, frameon=False, loc="lower center", ncols=2, bbox_to_anchor=(0.5, 0.0))
+    save(fig, "figS13_tg_vs_size_fsp3")
+
+
+def figS_shared_outlier_structures(n_sample: int = 15, seed: int = 0) -> None:
+    """Repeat units of a random sample of the polymers coloured purple in ``figS13_tg_vs_size_fsp3``
+    (Fsp3 >= 0.7 and off the median line in both b and c; list in ``analysis/tg_high_fsp3_shared_outliers.csv``).
+
+    ACS style: structures drawn with RDKit's ACS 1996 settings (the same bond length in every tile),
+    double-column width (7 in) and 8 pt Arial text.
+    """
+    from rdkit.Chem import Draw, rdDepictor
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    file = ROOT / "analysis" / "tg_high_fsp3_shared_outliers.csv"
+    if not file.exists():
+        return  # written by figS_tg_vs_size_fsp3
+    shared = pd.read_csv(file)
+    # Keep the original ten examples in the first two rows; append one new row
+    # sampled from the remaining outliers without duplicating a repeat unit.
+    first = shared.sample(min(10, n_sample), random_state=seed)
+    additional = (shared.drop(first.index).sample(min(10, len(shared) - len(first)), random_state=seed + 1)
+                  .sort_values("Tg(K)", ascending=False).head(n_sample - len(first)))
+    sample = pd.concat([first.sort_values("Tg(K)", ascending=False),
+                        additional], ignore_index=True)
+    sample.to_csv(ROOT / "analysis" / "tg_high_fsp3_shared_outliers_sample.csv", index=False)
+
+    dpi = 300
+    tile_w, tile_h = 1.4, 1.4  # inches; 5 columns = 7 in, the ACS double-column width
+    text_pt = 8
+
+    def draw(psmiles: str) -> np.ndarray:
+        """ACS 1996 drawing at ``dpi``: atom labels are ``text_pt`` and bonds 14.4 pt long; the bond length is
+        reduced only when the structure would not fit its tile, so the labels are the same size everywhere."""
+        mol = Chem.MolFromSmiles(psmiles)
+        rdDepictor.Compute2DCoords(mol)
+        mean_bond = Draw.MeanBondLength(mol)
+        xy = mol.GetConformer().GetPositions()
+        extent = xy.max(axis=0) - xy.min(axis=0)  # in bond-length units of the depiction
+        acs_bond_px = 14.4 / 72 * dpi
+        fit = min((tile_w * dpi * 0.92) / max(extent[0], 1e-6), (tile_h * dpi * 0.92) / max(extent[1], 1e-6))
+        scaling = min(acs_bond_px / mean_bond, fit)
+        drawer = rdMolDraw2D.MolDraw2DCairo(-1, -1)  # canvas sized to the molecule
+        opts = drawer.drawOptions()
+        rdMolDraw2D.SetACS1996Mode(opts, mean_bond)
+        opts.scalingFactor = scaling
+        opts.fixedBondLength = scaling * mean_bond  # pixels per bond
+        opts.fixedFontSize = int(round(text_pt / 72 * dpi))
+        opts.bondLineWidth = 0.6 / 72 * dpi
+        opts.setBackgroundColour((1, 1, 1))
+        drawer.DrawMolecule(mol)
+        drawer.FinishDrawing()
+        return plt.imread(io.BytesIO(drawer.GetDrawingText()))
+
+    images = [draw(m) for m in sample["PSMILES"]]
+    ncols, nrows = 5, -(-n_sample // 5)
+    with plt.rc_context({"font.size": 8, "font.family": "sans-serif", "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"]}):
+        fig, axes = plt.subplots(nrows, ncols, figsize=(tile_w * ncols, (tile_h + 0.62) * nrows))
+        for ax, img, (_, row), k in zip(axes.ravel(), images, sample.iterrows(), range(n_sample)):
+            w, h = img.shape[1] / dpi, img.shape[0] / dpi  # inches: every image is shown at its drawn size
+            ax.imshow(img, extent=(-w / 2, w / 2, -h / 2, h / 2), interpolation="lanczos")
+            ax.set_xlim(-tile_w / 2, tile_w / 2)
+            ax.set_ylim(-tile_h / 2, tile_h / 2)
+            ax.set_aspect("equal")
+            ax.axis("off")
+            ax.text(0.5, 0.0, f"ID {row['ID']}, Tg = {row['Tg(K)']:.0f} K\nFsp3 = {row['fsp3']:.2f}\nRot./heavy = {row['rot_per']:.2f}",
+                    transform=ax.transAxes, ha="center", va="top", fontsize=8, linespacing=1.3)
+            ax.text(0.0, 1.0, str(k + 1), transform=ax.transAxes, ha="left", va="top", fontsize=9, fontweight="bold")
+        for ax in axes.ravel()[n_sample:]:
+            ax.axis("off")
+        fig.subplots_adjust(left=0.01, right=0.99, top=0.995, bottom=0.14, hspace=0.5, wspace=0.0)
+        save(fig, "figS14_shared_outlier_structures")
+
+
+def figS_attribution_vs_flexibility() -> None:
+    """Mean GCN attribution of the Tg fragments against several descriptors related to flexibility,
+    in the style of fig10_explainability c. Descriptors: ``fragment_descriptors.flexibility_descriptors``
+    plus the number of rings and the rotatable bonds (raw and per heavy atom). Uncorrected p-values."""
+    table_file = ROOT / "analysis" / "tg_random_fragment_descriptors.csv"  # written by analyse_results.py
+    if not table_file.exists():
+        return
+    f = pd.read_csv(table_file)
+    if "kier_flexibility" not in f:
+        return  # table from an older run: rerun analyse_results.py
+    styles = {"acyclic": (REP_COLOURS["graph"], "o"), "aliphatic ring": (DIST_STYLE["Euclidean"][0], "D"),
+              "aromatic": (DIST_STYLE["Ruzicka"][0], "^")}  # as in fig10_explainability c
+    f["kind"] = np.where(f["aromatic"], "aromatic", np.where(f["rings"] > 0, "aliphatic ring", "acyclic"))
+    panels = [("fsp3", "fraction of sp3 carbons (Fsp3)"), ("rings", "rings in the fragment"),
+              ("ring_atom_frac", "fraction of heavy atoms in rings"), ("rigid_bond_frac", "fraction of bonds that cannot rotate\n(ring, double, triple, aromatic)"),
+              ("sp3_atom_frac", "fraction of sp3 heavy atoms\n(any element)"), ("conjugated_bond_frac", "fraction of conjugated bonds"),
+              ("kier_flexibility", "Kier flexibility index"), ("rot", "rotatable bonds"),
+              ("rot_per_heavy", "rotatable bonds per heavy atom\n(as in Figure 10c)")]
+    top = f.loc[f["attribution"].idxmax()]  # F1
+    rng = np.random.default_rng(5)
+
+    def free_corner(ax, x, y):
+        """Corner of the axes with the fewest points, for the statistics text."""
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        fx, fy = (x - x0) / (x1 - x0), (y - y0) / (y1 - y0)
+        boxes = {"tl": (fx < 0.4) & (fy > 0.72), "tr": (fx > 0.6) & (fy > 0.72), "bl": (fx < 0.4) & (fy < 0.28), "br": (fx > 0.6) & (fy < 0.28)}
+        return min(boxes, key=lambda k: boxes[k].sum())
+
+    with plt.rc_context({"font.size": 13, "axes.labelsize": 13.5, "xtick.labelsize": 12.5, "ytick.labelsize": 12.5, "legend.fontsize": 14}):
+        fig, axes = plt.subplots(3, 3, figsize=(13.6, 13.2), gridspec_kw={"wspace": 0.3, "hspace": 0.5})
+        for ax, (col, label), letter in zip(axes.ravel(), panels, "abcdefghi"):
+            spread = 0.012 * (f[col].max() - f[col].min())
+            for kind, (colour, marker) in styles.items():
+                d = f[f["kind"] == kind]
+                ax.scatter(d[col] + rng.normal(0, spread, len(d)), d["attribution"], s=np.clip(30 + 10 * np.sqrt(d["n"]), 30, 260), color=colour,
+                           marker=marker, ec="white", lw=0.5, alpha=0.9, label=kind, zorder=3)
+            fit = np.polyfit(f[col], f["attribution"], 1)
+            xs = np.linspace(f[col].min(), f[col].max(), 50)
+            ax.plot(xs, np.polyval(fit, xs), color=MUTED, ls="--", lw=1, zorder=2)
+            ax.axhline(0, color=GRID, lw=0.8, zorder=0)
+            ax.annotate("F1", (top[col], top["attribution"]), xytext=(-7 if top[col] > f[col].median() else 7, 0), textcoords="offset points",
+                        fontsize=13, fontweight="bold", va="center", ha="right" if top[col] > f[col].median() else "left", color=INK)
+            res = spearmanr(f[col], f["attribution"])
+            corner = free_corner(ax, f[col].to_numpy(), f["attribution"].to_numpy())
+            ax.text(0.04 if corner[1] == "l" else 0.96, 0.96 if corner[0] == "t" else 0.04, f"ρ = {res.statistic:+.2f}\np = {res.pvalue:.0e}",
+                    transform=ax.transAxes, ha="left" if corner[1] == "l" else "right", va="top" if corner[0] == "t" else "bottom", fontsize=13)
+            ax.set_xlabel(label)
+            ax.set_ylabel("mean attribution (scaled Tg)" if letter in "adg" else "")
+            ax.text(-0.14, 1.04, letter, transform=ax.transAxes, fontsize=18, fontweight="bold")
+        handles, labels = axes[0, 0].get_legend_handles_labels()
+        fig.legend(handles[:3], labels[:3], frameon=False, loc="upper center", ncols=3, bbox_to_anchor=(0.5, 0.955), markerscale=1.4, handletextpad=0.3)
+    save(fig, "figS12_attribution_vs_flexibility")
+
+
+def FigS1_GNNGlobalExplanations() -> None:
+    """The global GNN explanation of fig5_explain_gnn a (ridge) with the other two plot types of the
+    PolyNet GUI, bar (mean ± 95 % CI) and strip (individual scores and mean), plus a key of the
+    corresponding BRICS fragment substructures.
+
+    Both plots are made the way the Analyse Results page makes them: ``render_cached_global_attribution``
+    on the saved explanation, "F tags" labels taken from the whole saved analysis, the default colours,
+    per-model normalisation, 10 + 10 fragments and black tags (the GUI's default "Custom colour").
+    Changes for the paper: the plots are drawn side by side at the size they have on a page of width
+    7.2 in (text 11-13.5 pt), both share the x-axis label (they show the same quantity) and the long
+    title of the strip plot is shortened.
+    """
+    from polynet.config.enums import AttributionPlotType, FragmentationMethod, ImportanceNormalisationMethod
+    from polynet.explainability.explain import render_cached_global_attribution
+    from polynet.explainability.fragment_figures import fragment_label_table
+    from polynet.explainability.masking import fragment_attributions_to_distribution
+    from polynet.explainability.visualization import ordered_attribution_fragments
+
+    file = RESULTS / EXPLAIN_EXPERIMENT / "explanations" / "explanation.json"
+    if not file.exists():
+        return
+    cache = json.loads(file.read_text())
+    cache.pop("_masking_cache_version", None)
+    model = ["GCN_1"]  # the explained model: GCN of split 1, as in fig5_explain_gnn
+    test_ids = list(cache["GCN"]["1"])
+    scores = fragment_attributions_to_distribution(cache, model, None, FragmentationMethod.BRICS, ImportanceNormalisationMethod.NoNormalisation)
+    tags = fragment_label_table(scores)
+    labels = dict(zip(tags["Fragment"], tags["Tag"]))
+    images = []
+    plotted_scores = None
+    for plot_type in (AttributionPlotType.Bar, AttributionPlotType.Strip):
+        result = render_cached_global_attribution(
+            cache, model, test_ids, neg_color="#40bcde", pos_color="#e64747",
+            normalisation_type=ImportanceNormalisationMethod.PerModel, fragmentation_approach=FragmentationMethod.BRICS,
+            target_class=None, top_n=10, plot_type=plot_type, fragment_labels=labels, fragment_label_color="#000000",
+            match_fragment_label_colors=False, observation_count_position=None)
+        plotted_scores = result.attribution_dict
+        axis = result.figure.axes[0]
+        axis.set_xlabel("Attribution (Y − Y$_{masked}$)")
+        if plot_type == AttributionPlotType.Strip:  # the GUI title is wider than the plot at this size
+            axis.set_title("Scores and mean (diamond)", pad=10)
+        else:
+            axis.set_title("Fragment Mean Attribution", pad=10)
+        set_fonts(result.figure, tick=11, label=12.5, title=13.5, ytick=12.5)  # text sizes on the page, in pt
+        with plt.rc_context({"mathtext.default": "regular"}):  # subscript in the text font
+            images.append(trimmed(rasterise(result.figure, width=3.45 if plot_type == AttributionPlotType.Bar else 4.0,
+                                            height=4.6, font_scale=1.0)))
+    shown = ordered_attribution_fragments(plotted_scores, top_n=10)
+    key = tags.set_index("Fragment").loc[shown].reset_index()[["Tag", "SMARTS", "Fragment"]]
+    structures = fragment_structures(key, {})
+    gap, left = 0.15, 0.1
+    width = left + images[0].shape[1] / DPI + gap + images[1].shape[1] / DPI + 0.05
+    chart_height = max(i.shape[0] for i in images) / DPI + 0.4
+    canvas = Canvas(width, chart_height + 2.45)
+    x = left
+    for letter, img in zip("ab", images):
+        canvas.letter(letter, x - 0.05, 0.05)
+        canvas.image(img, x, 0.35)
+        x += img.shape[1] / DPI + gap
+    canvas.letter("c", 0.05, chart_height + 0.05)
+    canvas.image(structures, (width - structures.shape[1] / DPI) / 2, chart_height + 0.35)
+    save(canvas.fig, "FigS1_GNNGlobalExplanations")
+
+
+def FigS2_TMLGlobalExplanations() -> None:
+    """The global SHAP explanation of fig6_explain_tml a (beeswarm) with the other two plot types of
+    the PolyNet GUI, bar (mean |SHAP|) and violin (per-feature distribution).
+
+    Made as the Explain page makes them: ``render_cached_global_shap_attribution`` on the saved SHAP
+    values of the random forest on RDKit descriptors (split 1, test polymers), default colours,
+    per-model normalisation and the 5 most important features. For the paper the plots are drawn at the
+    size they have on the page (text 11-13 pt) and the long x label of the bar plot is shortened.
+    """
+    from polynet.config.enums import ProblemType, ShapGlobalPlotType
+    from polynet.explainability.shap_explain import render_cached_global_shap_attribution
+
+    if not (RESULTS / EXPLAIN_EXPERIMENT / "explanations" / "shap_rdkit.csv").exists():
+        return
+    cache, descriptors, test_ids = tml_cache()
+    model = ["random_forest-rdkit_1"]
+    images = []
+    for plot_type, width in ((ShapGlobalPlotType.Bar, 3.2), (ShapGlobalPlotType.Violin, 4.0)):
+        figure = render_cached_global_shap_attribution(
+            cache, model, descriptors, test_ids, ProblemType.Regression, neg_color=EXPLAIN_NEG, pos_color=EXPLAIN_POS,
+            top_n=5, plot_type=plot_type)["rdkit"].figure
+        figure.axes[0].set_xlabel("Mean |SHAP value|" if plot_type == ShapGlobalPlotType.Bar else "SHAP value")
+        if plot_type == ShapGlobalPlotType.Bar:
+            figure.axes[0].set_title("Feature importance", pad=10)
+        else:
+            figure.axes[0].set_title("SHAP value distribution", pad=10)
+            figure.axes[1].set_ylabel("Feature value")
+        set_fonts(figure, tick=11, label=12.5, title=13.5, ytick=11)
+        images.append(trimmed(rasterise(figure, width=width, height=3.5, font_scale=1.0)))
+    gap, left = 0.1, 0.1
+    canvas = Canvas(left + images[0].shape[1] / DPI + gap + images[1].shape[1] / DPI + 0.05, max(i.shape[0] for i in images) / DPI + 0.4)
+    x = left
+    for letter, img in zip("ab", images):
+        canvas.letter(letter, x - 0.05, 0.05)
+        canvas.image(img, x, 0.35)
+        x += img.shape[1] / DPI + gap
+    save(canvas.fig, "FigS2_TMLGlobalExplanations")
+
+
+def FigS3_TMLLocalExplanations() -> None:
+    """The local SHAP explanation of fig6_explain_tml b (waterfall) with the other two plot types of the
+    PolyNet GUI, force and bar, for the same polymer (365) and model.
+
+    Made as the Explain page makes them: ``render_cached_local_shap_attribution`` with
+    ``local_plot_type`` "force" and "bar", default colours, per-model normalisation and 5 features
+    (the force plot labels all the features that matter, whatever the limit). For the paper the plots are drawn at their page size (text 10-13 pt);
+    in the force plot, the feature values are rounded to three decimals (as in the bar plot) and the
+    feature labels are rotated by 90 degrees (the ``text_rotation`` option of ``shap.plots.force``),
+    because at the width of a page the horizontal labels overlap.
+    """
+    import re
+
+    from polynet.config.enums import ProblemType
+    from polynet.explainability.shap_explain import render_cached_local_shap_attribution
+
+    if not (RESULTS / EXPLAIN_EXPERIMENT / "explanations" / "shap_rdkit.csv").exists():
+        return
+    cache, descriptors, _ = tml_cache()
+    model = ["random_forest-rdkit_1"]
+
+    def local(plot_type: str) -> plt.Figure:
+        return render_cached_local_shap_attribution(
+            cache, model, descriptors, [EXPLAIN_SAMPLE], ProblemType.Regression, neg_color=EXPLAIN_NEG,
+            pos_color=EXPLAIN_POS, local_plot_type=plot_type, max_display=5)["rdkit"][0].figure
+
+    force = local("force")
+    axis = force.axes[0]
+    for text in axis.texts:
+        if " = " in text.get_text():  # feature label: 17-digit value -> three decimals, rotated
+            text.set_text(re.sub(r"-?\d+\.\d{4,}", lambda m: f"{float(m.group(0)):.3f}", text.get_text()))
+            text.set_rotation(90)
+            text.set_ha("center")
+            text.set_va("top")
+            text.set_clip_on(False)
+            if text.get_color() == axis.texts[0].get_color():  # the label of the first, "lowering" feature (right of the bar)
+                text.set_x(text.get_position()[0] + 0.06)
+            elif text.get_position()[0] > 1.0:  # the large red label next to it, on the left
+                text.set_x(text.get_position()[0] - 0.04)
+        elif text.get_text() in ("higher", "lower"):  # keep the arrow between the two words
+            text.set_x(text.get_position()[0] + (-0.07 if text.get_text() == "higher" else 0.07))
+    axis.set_ylim(-1.05, 0.15)  # room under the bar for the rotated labels (the labels above it are outside the axes)
+    axis.set_position([0.055, 0.02, 0.905, 0.72])  # taller axes: the strip above them (bar, f(x), title) stays as is
+    force_image = trimmed(rasterise(force, width=7.2, height=3.6, font_scale=0.85, tight=False))
+    bar = local("bar")
+    bar_image = trimmed(rasterise(bar, width=6.6, height=3.3, font_scale=0.85))
+    canvas = Canvas(7.3, force_image.shape[0] / DPI + bar_image.shape[0] / DPI + 0.95)
+    canvas.letter("a", 0.05, 0.05)
+    canvas.image(force_image, 0.1, 0.35)
+    y = 0.35 + force_image.shape[0] / DPI + 0.3
+    canvas.letter("b", 0.05, y - 0.3)
+    canvas.image(bar_image, 0.3, y)
+    save(canvas.fig, "FigS3_TMLLocalExplanations")
 
 
 # --- Supplementary: p-value matrices (PolyNet's plot) ------------------------------
 
 
+def pvalue_axes(ax, p: np.ndarray, labels: list[str], tick: float, annot: float) -> None:
+    """PolyNet's p-value matrix drawn on ``ax`` with square cells; the masked first row and last column are cropped."""
+    n = len(labels)
+    with drawn_on(ax.figure, ax):
+        plot_pvalue_matrix(p, labels, decimals=3, title="", x_label_fontsize=tick, y_label_fontsize=tick, tick_size=annot)
+    ax.set_xlim(0, n - 1)
+    ax.set_ylim(n, 1)
+    ax.set_xticks(np.arange(n - 1) + 0.5, labels[:-1], fontsize=tick, rotation=45, ha="right")
+    ax.set_yticks(np.arange(1, n) + 0.5, labels[1:], fontsize=tick, rotation=0)
+    ax.set_aspect("equal")
+    ax.tick_params(length=0)
+
+
 def figS_pvalues() -> None:
-    for name in ("tg_random", "tg_kmeans", "snr_random", "snr_kmeans"):
-        if not available(name):
+    """Tg: a) random split, b) k-means split (Nadeau–Bengio on test MAE, Holm). SNR: see ``figS_pvalues_snr``."""
+    for problem, title, size in (("tg", "Tg", (12.0, 6.6)),):
+        names = [f"{problem}_random", f"{problem}_kmeans"]
+        if not available(*names):
             continue
-        p, names = corrected_pvalues(per_split(name), name)
-        fig = plot_pvalue_matrix(p, [model_label(n) for n in names], height=5.5, width=6.5, decimals=2,
-                                 title=f"{name}: Nadeau–Bengio on test MAE (Holm)", title_fontsize=11,
-                                 x_label_fontsize=9, y_label_fontsize=9, tick_size=8)
-        save(fig, f"figS_pvalues_{name}")
+        fig, axes = plt.subplots(1, 2, figsize=size)
+        for ax, name, letter, split in zip(axes, names, "ab", ("random", "k-means")):
+            p, models = corrected_pvalues(per_split(name), name)
+            pvalue_axes(ax, p, [model_label(m).replace(" (count)", "") for m in models], tick=12, annot=10.5)
+        for ax, letter in zip(axes, "ab"):
+            ax.text(-0.02, 1.02, letter, transform=ax.transAxes, fontsize=17, fontweight="bold", va="bottom", ha="right")
+        fig.tight_layout()
+        save(fig, "figS10_pvalues_tg")
+
+
+def figS_pvalues_snr() -> None:
+    """The significance reported in fig11_ratio_ablation: Nadeau–Bengio on the test R² of the 10 random splits, Holm-corrected.
+    a) the three molar-ratio encodings compared within each tree/linear model (the Holm family is the 3 pairs of a model);
+    b) the four monomer-weighting strategies of the GCN (the family is the 6 pairs)."""
+    enc = {k: v for k, v in ENCODINGS.items() if available(k)}
+    gnn = {k: v for k, v in WEIGHTINGS.items() if available(f"snr_gnn_{k}")}
+    if len(enc) < 3 or not gnn:
+        return
+    models = ["random_forest-morgan", "xgboost-morgan", "linear_regression-morgan",
+              "random_forest-rdkit", "xgboost-rdkit", "linear_regression-rdkit"]
+    comparisons = [("ratio-weighted vs\nratios as columns", "snr_random", "snr_ratio_features"),
+                   ("ratio-weighted vs\nno ratios", "snr_random", "snr_ratio_none"),
+                   ("ratios as columns vs\nno ratios", "snr_ratio_features", "snr_ratio_none")]
+    r2 = {k: per_split(k, "r2") for k in enc}
+    grid = np.empty((len(comparisons), len(models)))
+    for j, m in enumerate(models):
+        p, names = corrected_pvalues({k: r2[k][m] for k in enc}, "snr_random")
+        for i, (_, a, b) in enumerate(comparisons):
+            grid[i, j] = p[names.index(a), names.index(b)]
+    notes = np.array([[("***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "") + ("\n<0.001" if p < 0.001 else f"\n{p:.3f}")
+                       for p in row] for row in grid], dtype=object).astype(str)
+    labels = [model_label(m).replace(" (count)", "") for m in models]
+
+    # Stack the matrices at manuscript width; six annotated columns cannot carry
+    # paper-sized type when both matrices are squeezed into one row.
+    fig = plt.figure(figsize=(7.5, 9.0))
+    ax_a = fig.add_axes([0.26, 0.65, 0.70, 0.28])
+    ax_b = fig.add_axes([0.43, 0.17, 0.38, 0.28])
+    sns.heatmap(grid, ax=ax_a, annot=notes, fmt="", cmap=sns.color_palette(["#D73027", "#4575B4"]), vmin=0, vmax=1, center=0.05,
+                cbar=False, linewidths=0.5, annot_kws={"fontsize": 13}, xticklabels=False, yticklabels=False)
+    ax_a.set_xticks(np.arange(len(models)) + 0.5, labels, fontsize=14, rotation=45, ha="right")
+    ax_a.set_yticks(np.arange(len(comparisons)) + 0.5, [c[0] for c in comparisons], fontsize=14, rotation=0)
+    ax_a.set_aspect("equal")
+    ax_a.tick_params(length=0)
+
+    r2_gnn = {lab: per_split(f"snr_gnn_{k}", "r2")["GCN"] for k, lab in gnn.items()}
+    p, names = corrected_pvalues(dict(r2_gnn), f"snr_gnn_{next(iter(gnn))}")
+    pvalue_axes(ax_b, p, [n.replace("\n", " ") for n in names], tick=14, annot=13)
+    for ax, letter in zip((ax_a, ax_b), "ab"):
+        ax.text(-0.02, 1.02, letter, transform=ax.transAxes, fontsize=18, fontweight="bold", va="bottom", ha="right")
+    save(fig, "figS15_pvalues_snr")
 
 
 def main() -> None:
@@ -850,11 +1705,22 @@ def main() -> None:
     sims = {s: test_similarity(f"tg_{s}") for s in ("random", "kmeans") if available(f"tg_{s}")}
     print("Figures:")
     fig1_splitting(sims)
-    fig2_error_vs_similarity(sims)
     fig3_applicability_domain()
+    figS_estimated_vs_observed_error()
     fig4_explainability()
+    figS_fragments()
     fig6_ratio_ablation()
+    fig_evaluation_outputs()
+    fig_explain_gnn()
+    fig_explain_tml()
+    figS_tg_vs_size_fsp3()
+    figS_shared_outlier_structures()
+    figS_attribution_vs_flexibility()
+    FigS1_GNNGlobalExplanations()
+    FigS2_TMLGlobalExplanations()
+    FigS3_TMLLocalExplanations()
     figS_pvalues()
+    figS_pvalues_snr()
     print(f"Saved to {OUT}")
 
 
