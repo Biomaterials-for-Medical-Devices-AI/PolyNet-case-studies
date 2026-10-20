@@ -1,0 +1,132 @@
+# =============================================================================
+# PolyNet case studies — explanations of 19F MRI SNR models (GNN and traditional ML)
+# =============================================================================
+# The GCN with per-monomer pooling (the best GNN of the molar-ratio ablation) and a
+# random forest on ratio-weighted RDKit descriptors, on the same 10 random splits as
+# snr_random.yaml. PolyNet explains them in two ways:
+#   - GNN: chemistry masking on BRICS fragments (Wu et al., Nat. Commun. 2023);
+#          global = fragment attributions over the test polymers,
+#          local  = atoms of one polymer coloured by their fragment's attribution
+#   - TML: SHAP (global beeswarm of the test polymers; local waterfall of one polymer)
+# One model of each kind (split 1) is explained, as an example. The local explanations
+# are for polymer 365 (0.25/0.25/0.25/0.10/0.15 of monomers 1-5), a test polymer of split 1.
+#
+# Run from the repository root:
+#   polynet run --config configs/snr_explain.yaml
+# =============================================================================
+
+experiment:
+  name: "snr_explain"
+  output_dir: "results/snr_explain"
+  random_seed: 42
+
+data:
+  data_name: "snr_train.csv"
+  data_path: "datasets/snr_train.csv"
+  smiles_cols: ["smiles_1", "smiles_2", "smiles_3", "smiles_4", "smiles_5", "smiles_6"]
+  canonicalise_smiles: true
+  target_variable_col: "SNR"
+  problem_type: "regression"
+  string_representation: "psmiles"
+  id_col: "ID"
+  num_classes: 1
+  target_variable_name: "SNR"
+  target_variable_units: null
+  class_names: null
+
+representations:
+  smiles_merge_approach: "weighted_average"
+  node_features:
+    GetAtomicNum:
+      allowable_vals: [6, 8, 9, 16]        # C O F S
+      wildcard: false
+    GetTotalNumHs:
+      allowable_vals: [0, 1, 2, 3]
+      wildcard: false
+    IsAttachmentPoint: {}
+  edge_features:
+    GetBondTypeAsDouble:
+      allowable_vals: [1.0, 2.0]
+      wildcard: true
+  molecular_descriptors:
+    rdkit: "all"
+  weights_col:
+    smiles_1: "ratio_1"
+    smiles_2: "ratio_2"
+    smiles_3: "ratio_3"
+    smiles_4: "ratio_4"
+    smiles_5: "ratio_5"
+    smiles_6: "ratio_6"
+
+splitting:
+  split_type: "train_val_test"
+  split_method: "random"
+  train_set_balance: null
+  test_ratio: 0.15
+  val_ratio: 0.15
+  n_bootstrap_iterations: 10
+  sampler: "random"
+
+gnn_training:
+  train_gnn: true
+  gnn_convolutional_layers:
+    GCN:
+      LearningRate: 0.001
+      BatchSize: 32
+      improved: false
+      embedding_dim: 64
+      n_convolutions: 3
+      readout_layers: 2
+      dropout: 0.1
+      pooling: "global_mean_pool"
+      apply_weighting_to_graph: "per_monomer_pooling"
+
+training:
+  epochs: 200
+
+target_transform:
+  strategy: "standard_scaler"
+
+feature_preprocessing:
+  scaler: "standard_scaler"
+  selectors:
+    variance:
+      threshold: 0.05
+    correlation:
+      threshold: 0.95
+
+tml_models:
+  train_tml: true
+  include_validation_in_training: false
+  selected_models:
+    random_forest:
+      n_estimators: 300
+      max_depth: 20
+
+# --- GNN explanations: chemistry masking on BRICS fragments -------------------
+explainability:
+  enabled: true
+  algorithm: "chemistry_masking"
+  models: ["GCN"]
+  bootstraps: [1]
+  fragmentation: "brics"
+  explain_set: "test"
+  normalisation: "per_model"
+  target_class: null
+  plot_type: "ridge"
+  top_n: 10
+  local_explain_mol_ids: ["365"]
+
+# --- TML explanations: SHAP ---------------------------------------------------
+tml_explainability:
+  enabled: true
+  models: ["random_forest"]
+  representations: ["rdkit"]
+  bootstraps: [1]
+  explain_set: "test"
+  normalisation: "per_model"
+  target_class: null
+  plot_type: "beeswarm"
+  top_n: 15
+  local_explain_sample_ids: ["365"]
+  local_plot_type: "waterfall"
