@@ -10,4 +10,4 @@ dependencies:
   - python=3.11
   - pip
   - pip:
-      - polynet==1.0.3
+      - polynet==1.0.4

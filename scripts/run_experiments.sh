@@ -26,7 +26,7 @@ if [ "$#" -gt 0 ]; then
 else
     EXPERIMENTS=(
         snr_random snr_kmeans snr_ratio_features snr_ratio_none
-        snr_gnn_per_monomer_pooling snr_gnn_before_pooling snr_gnn_before_mpp snr_gnn_no_weighting
+        snr_gnn_per_monomer_pooling snr_gnn_before_pooling snr_gnn_before_mpp snr_gnn_no_weighting snr_explain
         tg_target_property tg_kmeans tg_random
     )
 fi

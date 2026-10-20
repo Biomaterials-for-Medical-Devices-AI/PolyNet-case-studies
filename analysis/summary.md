@@ -137,6 +137,38 @@ Descriptors with an established relationship to Tg kept after feature selection:
   - raise Tg most: `C1C2CC3CC1CC(C2)C3`, `O=C1CCC(=O)N1`, `c1ccc2ocnc2c1`, `C1CC2CCC1C2`, `O=C1NC(=O)c2ccccc21`
   - lower Tg most: `CCCCCCCCCCC`, `CCCCCCCCCCCC`, `CCCCCCCCCC`, `CCCCCCCCC=O`, `CCCCC=O`
 
+### tg_random: what drives the fragment attributions (46 fragments with ≥ 2 heavy atoms)
+
+- all fragments, rot: ρ = -0.78 (p = 2.3e-10)
+- all fragments, rot_per_heavy: ρ = -0.80 (p = 3.7e-11)
+- all fragments, rings: ρ = +0.74 (p = 4.6e-09)
+- all fragments, het_frac: ρ = +0.31 (p = 3.4e-02)
+- all fragments, n_het: ρ = +0.40 (p = 5.7e-03)
+- aromatic fragments (n = 17), heteroatom fraction: ρ = +0.75 (p = 0.001; p = 0.020 corrected for the 177 descriptor × subset combinations scanned)
+- strongest combinations after correction:
+  - non-aromatic (n = 29), rot: ρ = -0.85, corrected p = 0.001
+  - flexible (>= 1 rotatable bond) (n = 28), rot_per_heavy: ρ = -0.85, corrected p = 0.001
+  - non-aromatic (n = 29), rot_per_heavy: ρ = -0.84, corrected p = 0.002
+  - flexible (>= 1 rotatable bond) (n = 28), rot: ρ = -0.82, corrected p = 0.004
+  - acyclic (n = 25), rot: ρ = -0.82, corrected p = 0.004
+
+#### tg_random: Fsp3 or rotatable bonds? (46 fragments)
+
+- Fsp3 vs rotatable bonds per heavy atom: ρ = +0.67
+- attribution vs Fsp3: ρ = -0.55 (p = 8.3e-05)
+- attribution vs rotatable bonds per heavy atom: ρ = -0.80 (p = 3.7e-11)
+- attribution vs Fsp3, controlling for the other: partial ρ = +0.10 (p = 0.518; 95 % bootstrap interval -0.27 to +0.40)
+- attribution vs rotatable bonds per heavy atom, controlling for the other: partial ρ = -0.64 (p = 1.4e-06; 95 % bootstrap interval -0.84 to -0.32)
+- fully saturated fragments (Fsp3 = 1, n = 19): attribution from -0.63 to +0.75, ρ with rotatable bonds per heavy atom = -0.87; mean attribution -0.24 for the 14 flexible (>= 0.3 rotatable bonds per heavy atom) and +0.19 for the 5 rigid ones
+
+#### tg_random: Tg, Fsp3 and rotatable bonds of the 3000 training polymers
+
+- Tg vs Fsp3: ρ = -0.73 (p < 1e-100)
+- Tg vs rotatable bonds per heavy atom: ρ = -0.80 (p < 1e-100)
+- rotatable bonds per heavy atom vs Fsp3: ρ = +0.81
+- Tg vs Fsp3, controlling for the other: partial ρ = -0.12 (p = 3.1e-11)
+- Tg vs rotatable bonds per heavy atom, controlling for the other: partial ρ = -0.52 (p < 1e-100)
+
 ## 4. Property extrapolation
 
 ### Property extrapolation: target_property vs random split

@@ -45,6 +45,15 @@ from rdkit.Chem import Descriptors, rdMolDescriptors  # noqa: E402
 from scipy.stats import spearmanr  # noqa: E402
 from sklearn.metrics import roc_auc_score  # noqa: E402
 
+from fragment_descriptors import (  # noqa: E402
+    bootstrap_partial_spearman,
+    fraction_csp3,
+    fragment_table,
+    heavy_atoms,
+    partial_spearman,
+    rotatable_bonds,
+    scan,
+)
 from polynet.applicability import KNNApplicabilityDomain  # noqa: E402
 from polynet.applicability.reference import (  # noqa: E402
     TML,
@@ -410,6 +419,90 @@ def masking_check(experiment: str, fragmentation: str = "brics") -> None:
         )
 
 
+def fragment_scan(experiment: str = "tg_random") -> None:
+    """What drives the GNN fragment attributions: flexibility, ring content and polarity.
+
+    Fragments with two or more heavy atoms (seen ≥ 10 times) are described by the corrected
+    rotatable-bond count, ring count and polarity descriptors (``fragment_descriptors.py``).
+    Every descriptor is correlated with the attribution in several subsets; ``p_family`` corrects
+    for having looked at all of these combinations (permutation test).
+    """
+    source = OUT / f"{experiment}_fragment_attributions.csv"
+    if not source.exists():
+        return
+    fragments = pd.read_csv(source).rename(columns={"mean attribution": "attribution"})
+    table = fragment_table(fragments)
+    table.to_csv(OUT / f"{experiment}_fragment_descriptors.csv", index=False)
+    results = scan(table)
+    results.to_csv(OUT / f"{experiment}_fragment_scan.csv", index=False)
+    say(f"\n### {experiment}: what drives the fragment attributions ({len(table)} fragments with ≥ 2 heavy atoms)\n")
+    for descriptor in ("rot", "rot_per_heavy", "rings", "het_frac", "n_het"):
+        r = spearmanr(table[descriptor], table["attribution"])
+        say(f"- all fragments, {descriptor}: ρ = {r.statistic:+.2f} (p = {r.pvalue:.1e})")
+    aromatic = results[(results["subset"] == "aromatic") & (results["descriptor"] == "het_frac")].iloc[0]
+    say(
+        f"- aromatic fragments (n = {int(aromatic['n'])}), heteroatom fraction: ρ = {aromatic['rho']:+.2f} "
+        f"(p = {aromatic['p']:.3f}; p = {aromatic['p_family']:.3f} corrected for the {len(results)} "
+        "descriptor × subset combinations scanned)"
+    )
+    say("- strongest combinations after correction:")
+    for _, r in results.sort_values("p_family").head(5).iterrows():
+        say(f"  - {r['subset']} (n = {int(r['n'])}), {r['descriptor']}: ρ = {r['rho']:+.2f}, corrected p = {r['p_family']:.3f}")
+    fsp3_vs_flexibility(table, experiment)
+
+
+def format_p(p: float) -> str:
+    return "< 1e-100" if p < 1e-100 else f"{p:.1e}" if p < 0.001 else f"{p:.3f}"
+
+
+def fsp3_vs_flexibility(table: pd.DataFrame, experiment: str) -> None:
+    """Is the association of the fragment attributions with Fsp3 due to the rotatable bonds?
+
+    Fsp3 (fraction of sp3 carbons) and the rotatable bonds per heavy atom are correlated; their
+    partial correlations with the attribution show which one carries the association.
+    """
+    f = table.assign(fsp3=table["fragment"].map(fraction_csp3)).dropna(subset=["fsp3"])
+    n = len(f)
+    say(f"\n#### {experiment}: Fsp3 or rotatable bonds? ({n} fragments)\n")
+    say(f"- Fsp3 vs rotatable bonds per heavy atom: ρ = {spearmanr(f['fsp3'], f['rot_per_heavy']).statistic:+.2f}")
+    for name, column in (("Fsp3", "fsp3"), ("rotatable bonds per heavy atom", "rot_per_heavy")):
+        r = spearmanr(f[column], f["attribution"])
+        say(f"- attribution vs {name}: ρ = {r.statistic:+.2f} (p = {r.pvalue:.1e})")
+    for name, column, control in (("Fsp3", "fsp3", "rot_per_heavy"), ("rotatable bonds per heavy atom", "rot_per_heavy", "fsp3")):
+        rho, p = partial_spearman(f, column, [control], "attribution")
+        low, high = bootstrap_partial_spearman(f, column, [control], "attribution")
+        say(f"- attribution vs {name}, controlling for the other: partial ρ = {rho:+.2f} (p = {format_p(p)}; 95 % bootstrap interval {low:+.2f} to {high:+.2f})")
+    saturated = f[f["fsp3"] == 1]
+    r = spearmanr(saturated["rot_per_heavy"], saturated["attribution"])
+    rigid, flexible = saturated[saturated["rot_per_heavy"] < 0.3], saturated[saturated["rot_per_heavy"] >= 0.3]
+    say(
+        f"- fully saturated fragments (Fsp3 = 1, n = {len(saturated)}): attribution from {saturated['attribution'].min():+.2f} to "
+        f"{saturated['attribution'].max():+.2f}, ρ with rotatable bonds per heavy atom = {r.statistic:+.2f}; mean attribution "
+        f"{flexible['attribution'].mean():+.2f} for the {len(flexible)} flexible (>= 0.3 rotatable bonds per heavy atom) and "
+        f"{rigid['attribution'].mean():+.2f} for the {len(rigid)} rigid ones"
+    )
+
+
+def polymer_flexibility(experiment: str = "tg_random") -> None:
+    """The same question on the measured Tg of the training polymers (repeat units as PSMILES)."""
+    file = ROOT / "datasets" / "tg_train.csv"
+    if not file.exists():
+        return
+    data = pd.read_csv(file)
+    smiles = data["PSMILES"]
+    data["rot_per"] = smiles.map(rotatable_bonds) / smiles.map(heavy_atoms)
+    data["fsp3"] = smiles.map(fraction_csp3)
+    data = data.dropna(subset=["fsp3"])
+    say(f"\n#### {experiment}: Tg, Fsp3 and rotatable bonds of the {len(data)} training polymers\n")
+    for name, column in (("Fsp3", "fsp3"), ("rotatable bonds per heavy atom", "rot_per")):
+        r = spearmanr(data[column], data["Tg(K)"])
+        say(f"- Tg vs {name}: ρ = {r.statistic:+.2f} (p {'' if r.pvalue < 1e-100 else '= '}{format_p(r.pvalue)})")
+    say(f"- rotatable bonds per heavy atom vs Fsp3: ρ = {spearmanr(data['rot_per'], data['fsp3']).statistic:+.2f}")
+    for name, column, control in (("Fsp3", "fsp3", "rot_per"), ("rotatable bonds per heavy atom", "rot_per", "fsp3")):
+        rho, p = partial_spearman(data, column, [control], "Tg(K)")
+        say(f"- Tg vs {name}, controlling for the other: partial ρ = {rho:+.2f} (p {'' if p < 1e-100 else '= '}{format_p(p)})")
+
+
 # ---------------------------------------------------------------------------
 # 4. Property extrapolation
 # ---------------------------------------------------------------------------
@@ -554,6 +647,8 @@ def main() -> None:
     say("\n## 3. Explainability vs known structure–Tg relationships")
     shap_check("tg_random")
     masking_check("tg_random")
+    fragment_scan("tg_random")
+    polymer_flexibility("tg_random")
     say("\n## 4. Property extrapolation")
     property_extrapolation()
     say("\n## 5. Molar-ratio ablation")

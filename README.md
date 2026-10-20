@@ -22,6 +22,7 @@ scripts/
   prepare_data.py       builds datasets/ from PolyNet's built-in benchmarks
   run_experiments.sh    runs every experiment, then the analysis and the figures
   analyse_results.py    tables and a written summary   -> analysis/
+  fragment_descriptors.py  fragment descriptors (rotatable bonds, polarity) used by the two scripts below
   make_figures.py       paper figures (PDF + PNG)      -> figures/
 analysis/     summary.md and CSV tables of the results
 figures/      paper figures
@@ -102,6 +103,7 @@ bash scripts/run_experiments.sh
 | `snr_kmeans.yaml` | SNR | k-means clusters (10) | as `snr_random` | |
 | `snr_ratio_features.yaml` | SNR | as `snr_random` | as `snr_random` | molar ratios as plain columns |
 | `snr_ratio_none.yaml` | SNR | as `snr_random` | as `snr_random` | no molar ratios |
+| `snr_explain.yaml` | SNR | as `snr_random` | GCN (per-monomer pooling), random forest × RDKit | explains one model of each kind: GNN fragment masking and SHAP, global and for polymer 365 |
 | `snr_gnn_<weighting>.yaml` | SNR | as `snr_random` | GCN | one monomer-weighting strategy each: `per_monomer_pooling`, `before_pooling`, `before_mpp`, `no_weighting` |
 
 All hyperparameters are fixed (no optimisation). Run times for the paper results:
@@ -127,17 +129,27 @@ python scripts/make_figures.py
 ```
 
 `analysis/summary.md` describes the results in words, with the tables in
-`analysis/*.csv`. The figures use PolyNet's own tools (applicability domain,
+`analysis/*.csv`. For the Tg explanations it also tests what drives the GNN fragment
+attributions (`analysis/tg_random_fragment_*.csv`): rotatable bonds, ring content and
+polarity descriptors, with p-values corrected for the descriptor × subset combinations scanned. The figures use PolyNet's own tools (applicability domain,
 statistical tests, parity and p-value plots) plus matplotlib, seaborn and RDKit:
 
 | File | Paper figure |
 |---|---|
-| `figures/fig1_splitting` | Figure 9 |
-| `figures/fig3_applicability_domain_tg` | Figure 10 |
-| `figures/fig4_explainability` | Figure 11 |
-| `figures/fig6_ratio_ablation` | Figure 12 |
-| `figures/fig3_applicability_domain_snr` | Figure 13 |
-| `figures/fig2_error_vs_similarity`, `figS_*` | not in the paper |
+| `figures/fig4_evaluation_outputs` | Figure 4: Tg parity, GCN learning curve (split 1), split MAE, and pairwise p-values |
+| `figures/fig5_explain_gnn` | Figure 5 |
+| `figures/fig6_explain_tml` | Figure 6 |
+| `figures/fig8_splitting` | Figure 8 |
+| `figures/fig9_applicability_domain_tg` | Figure 9 |
+| `figures/fig10_explainability` | Figure 10 |
+| `figures/fig11_ratio_ablation` | Figure 11 |
+| `figures/fig12_applicability_domain_snr` | Figure 12 |
+| `figures/FigS1_GNNGlobalExplanations` | Figure S1: bar and strip versions of Figure 5a, with the labelled fragment substructures |
+| `figures/FigS2_TMLGlobalExplanations` | Figure S2: bar and violin versions of Figure 6a |
+| `figures/FigS3_TMLLocalExplanations` | Figure S3: force and bar versions of Figure 6b |
+| `figures/figS_*` | not in the paper |
+
+The supplementary figure about Fsp3 and rotatable bonds (`figS13_tg_vs_size_fsp3`) is described in `analysis/si_text_fsp3_vs_rotatable_bonds.md` (draft SI text and caption).
 
 Both scripts only need `results/` and `datasets/`, and skip experiments that have
 not been run. Test-set similarities are cached in `results/.cache/`; delete it after
